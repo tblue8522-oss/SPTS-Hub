@@ -11,7 +11,7 @@ _G.SPTS_HUB_STOP = nil
 -- [1] Load JDUI (sets _G.JDUI since loadstring drops returns)
 do
     local okLoad, errLoad = pcall(function()
-        local src = httpget("https://raw.githubusercontent.com/jdev-studio/jdui/refs/heads/main/JDUI")
+        local src = httpget("https://raw.githubusercontent.com/tblue8522-oss/SPTS-Hub/main/JDUI.lua")
         local fn = loadstring(src)
         assert(fn, "JDUI source could not be compiled")
         fn()

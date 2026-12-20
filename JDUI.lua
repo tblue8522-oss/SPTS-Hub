@@ -1,3 +1,6 @@
+-- JDUI 1.1.1 (patched): Shift keys can be bound, clicking outside a textbox commits it, key repeat in text fields,
+-- full callback errors in the console, stale Drawing cleanup, text width follows the real card width,
+-- throttled dropdown refresh, unique config keys, keyboard layouts (US / Latam).
 local env=getfenv()
 local old=env.JDUI or rawget(_G,"JDUI")
 if type(old)=="table" and old.Destroy then pcall(old.Destroy,old) end
@@ -45,7 +48,7 @@ local function copyStyle(t,where)
  end
  return out
 end
-local app={Version="1.1.0",Title="JDUI",Subtitle="",CaptureInput=true,StartupSound=true,Effects=true,ReducedMotion=false,EffectStrength=0.8,Opacity=1,Scale=1,Alive=true,Tabs={},Theme="Purple",Keybind=0xA1,Visible=true,Layout=copyStyle(layoutDefaults,"Layout")}
+local app={Version="1.1.1",Title="JDUI",Subtitle="",CaptureInput=true,StartupSound=true,Effects=true,ReducedMotion=false,EffectStrength=0.8,Opacity=1,Scale=1,Alive=true,Tabs={},Theme="Purple",Keybind=0xA1,Visible=true,Layout=copyStyle(layoutDefaults,"Layout")}
 env.JDUI=app;pcall(rawset,_G,"JDUI",app)
 local run=game:GetService("RunService")
 local workspace=game:GetService("Workspace")
@@ -69,6 +72,7 @@ task.spawn(function()
  if ok then avatarData=data end
 end)
 local pool,animations,notices={},{open=0},{}
+app._purge,app._used={},{}
 local sequence,frame,connection=0,0,nil
 local x,y,S,W,H=100,100,1,800,450
 local positionSet=false
@@ -255,7 +259,7 @@ local function fire(fn,...)
  local args={...}
  task.spawn(function()
   local ok,err=pcall(function() fn(unpackArgs(args)) end)
-  if not ok and app.Alive then app:Notify({Title="Script error",Content=tostring(err),Type="error",Duration=6}) end
+  if not ok and app.Alive then warn("JDUI callback error: "..tostring(err));app:Notify({Title="Script error",Content=tostring(err),Type="error",Duration=6}) end
  end)
 end
 function app:Notify(options,message)
@@ -426,16 +430,47 @@ local function keyName(k)
  if k>=0x30 and k<=0x5A then return string.char(k) end
  return string.format("Key 0x%02X",k)
 end
-local function keyCharacter(k,shift)
+-- Layout tables are best effort (virtual-key codes, not scan codes). Dead keys are skipped.
+-- Override or add keys with app:SetKeyMap(vk, plain, shift, altgr).
+local keyLayouts={
+ us={digits=")!@#$%^&*(",
+  plain={[0xBA]=";",[0xBB]="=",[0xBC]=",",[0xBD]="-",[0xBE]=".",[0xBF]="/",[0xC0]="`",[0xDB]="[",[0xDC]="\\",[0xDD]="]",[0xDE]="'"},
+  shift={[0xBA]=":",[0xBB]="+",[0xBC]="<",[0xBD]="_",[0xBE]=">",[0xBF]="?",[0xC0]="~",[0xDB]="{",[0xDC]="|",[0xDD]="}",[0xDE]="\""},
+  altgr={}},
+ latam={digits="=!\"#$%&/()",
+  plain={[0xBB]="+",[0xBC]=",",[0xBD]="-",[0xBE]=".",[0xC0]="ñ",[0xDB]="'",[0xDC]="|",[0xDD]="¿",[0xDE]="{",[0xBF]="}",[0xE2]="<"},
+  shift={[0xBB]="*",[0xBC]=";",[0xBD]="_",[0xBE]=":",[0xC0]="Ñ",[0xDB]="?",[0xDC]="°",[0xDD]="¡",[0xDE]="[",[0xBF]="]",[0xE2]=">"},
+  altgr={[0x51]="@",[0xDB]="\\"}}
+}
+app.KeyboardLayout="us"
+local function keyCharacter(k,shift,altgr)
+ local layout=keyLayouts[app.KeyboardLayout] or keyLayouts.us
+ local custom=app.KeyMap and app.KeyMap[k]
+ if custom then local v=(altgr and custom[3]) or (shift and custom[2]) or custom[1];if v then return v end end
+ if altgr and layout.altgr[k] then return layout.altgr[k] end
  if k>=0x41 and k<=0x5A then local s=string.char(k);return shift and s or s:lower() end
  if k>=0x30 and k<=0x39 then
-  local plain="0123456789";local shifted=")!@#$%^&*(";local i=k-0x30+1
-  return (shift and shifted or plain):sub(i,i)
+  if shift then local i=k-0x30+1;return layout.digits:sub(i,i) end
+  return string.char(k)
  end
+ if k>=0x60 and k<=0x69 then return string.char(k-0x60+0x30) end
  if k==0x20 then return " " end
- local plain={[0xBA]=";",[0xBB]="=",[0xBC]=",",[0xBD]="-",[0xBE]=".",[0xBF]="/",[0xC0]="`",[0xDB]="[",[0xDC]="\\",[0xDD]="]",[0xDE]="'"}
- local shifted={[0xBA]=":",[0xBB]="+",[0xBC]="<",[0xBD]="_",[0xBE]=">",[0xBF]="?",[0xC0]="~",[0xDB]="{",[0xDC]="|",[0xDD]="}",[0xDE]="\""}
- return (shift and shifted or plain)[k]
+ return (shift and layout.shift or layout.plain)[k]
+end
+function app:SetKeyboardLayout(name)
+ local key=string.lower(tostring(name))
+ assert(keyLayouts[key],"Unknown keyboard layout '"..tostring(name).."' (use \"US\" or \"Latam\")")
+ self.KeyboardLayout=key;return self
+end
+function app:SetKeyMap(vk,plain,shift,altgr)
+ assert(type(vk)=="number","SetKeyMap needs a VK key code")
+ self.KeyMap=self.KeyMap or {};self.KeyMap[vk]={plain,shift,altgr};return self
+end
+local function applyTextKey(cap,k)
+ if k==8 then cap.text=(cap.text:gsub("[^\128-\191][\128-\191]*$",""));return end
+ local shift=iskeypressed(0x10) or iskeypressed(0xA0) or iskeypressed(0xA1)
+ local char=keyCharacter(k,shift,iskeypressed(0xA5))
+ if char and #cap.text+#char<=cap.control.MaxLength then cap.text=cap.text..char end
 end
 function app:SetKeybind(vk)
  assert(type(vk)=="number" and vk>=8 and vk<=254 and vk==math.floor(vk) and vk~=27,"Use a VK key code (8..254), except Escape")
@@ -497,7 +532,14 @@ function Control:SetMaxSelections(value) assert(self.Kind=="dropdown","SetMaxSel
 function Control:Remove()
  local list=self.Owner and self.Owner.Controls
  if list then for i,c in ipairs(list) do if c==self then table.remove(list,i);break end end end
- self.Removed=true;return self
+ self.Removed=true
+ local purge,used=app._purge,app._used
+ purge[#purge+1]=self.Id
+ if self.ConfigKey then used[self.ConfigKey]=nil end
+ if self.Kind=="island" then
+  for _,row in ipairs(self.Controls) do purge[#purge+1]=row.Id;if row.ConfigKey then used[row.ConfigKey]=nil end end
+ end
+ return self
 end
 local function optionIndex(c,value) for i,item in ipairs(c.Options) do if item==value then return i end end end
 function Control:SetOptions(options)
@@ -612,7 +654,16 @@ function Tab:_add(kind,o)
  elseif kind=="colorpicker" then c:SetValue(o.Default or white,true) end
  c.Default=cloneValue(c.Value)
  animations[c.Id.."appear"]=0
- if o.Save~=false then c.ConfigKey=o.Flag or ((self.KeyPrefix or self.Title).."/"..c.Title) end
+ if o.Save~=false then
+  local key=o.Flag or ((self.KeyPrefix or self.Title).."/"..c.Title)
+  local used=app._used
+  if used[key] then
+   local n=2;while used[key.." #"..n] do n=n+1 end
+   warn("JDUI: duplicate config key '"..key.."', using '"..key.." #"..n.."' (pass a Flag to keep it stable)")
+   key=key.." #"..n
+  end
+  used[key]=true;c.ConfigKey=key
+ end
  applySaved(c)
  self.Controls[#self.Controls+1]=c;return c
 end
@@ -680,13 +731,14 @@ end
 local home=app:AddTab({Title="Home",Icon="home"});app.Home=home
 local settings=app:AddTab({Title="Settings",Icon="gear"});app.Settings=settings
 home:AddLabel({Title="Welcome.",Icon="home"})
-local themeControl=settings:AddDropdown({Title="Theme",Description="colors",Options={"Purple","Green","Blue","Black"},Default="Purple",Callback=function(v) app:SetTheme(v) end})
+local themeControl=settings:AddDropdown({Title="Theme",Description="colors",Options={"Purple","Green","Blue","Black"},Default="Purple",Save=false,Callback=function(v) app:SetTheme(v) end})
 app.ThemeControl=themeControl
 settings:_add("keybind",{Title="Menu keybind",Description="Click to record a key. Escape cancels."})
 settings:AddButton({Title="Test notification",Description="Test.",Icon="info",ButtonText="Test",Callback=function()
  app:Notify({Title="Notification test",Content="it works.",Type="success",Duration=5})
 end})
 settings:AddDropdown({Title="Content overflow",Options={"Pages","Scroll"},Default="Pages",Callback=function(mode) app:SetOverflow(mode) end})
+settings:AddDropdown({Title="Keyboard layout",Description="Text input mapping",Options={"US","Latam"},Default="US",Callback=function(v) app:SetKeyboardLayout(v) end})
 
 local function glow(id,px,py,w,h,strength,z)
  if not app.Effects then return end
@@ -924,6 +976,7 @@ local function drawRangeSlider(c,id,sx,trackY,sw,ca)
  box(id.."thumb2",sx+sw*t2-5,trackY-4,11,11,ink,ca,6,32)
 end
 local function drawTextbox(c,id,bx,by,bw,bh,ca)
+ c._hit={x+bx*S,y+by*S,x+(bx+bw)*S,y+(by+bh)*S}
  local editing=capture and capture.kind=="text" and capture.control==c
  local over=hit(bx,by,bw,bh)
  box(id.."textbox",bx,by,bw,bh,ink,(.055+ease(id.."edit",editing and .10 or over and .05 or 0))*ca,math.min(8,bh/2),30)
@@ -1130,7 +1183,7 @@ local function renderPopup()
   if popup and click and not hit(p.x,py,w,height,true) then p.Closing=true;click=false end
   return
  end
- if c.OptionsProvider then c:Refresh() end
+ local nowT=tick();if c.OptionsProvider and (not p.refreshAt or nowT>=p.refreshAt) then p.refreshAt=nowT+.5;c:Refresh() end
  local options=c.Options;local searchHeight=0;local query=""
  if c.Searchable then
   searchHeight=36
@@ -1430,27 +1483,42 @@ local function render()
  local wasCapture=capture~=nil
  if capture and active then
   local cap=capture
-  for k=8,254 do
-   local held=iskeypressed(k)
-   if held and not cap.keys[k] and k~=16 and k~=17 and k~=18 and k~=0xA0 and k~=0xA1 then
-    if cap.kind=="text" then
-     if k==27 then
-      if cap.control.OnCancel then cap.control:OnCancel() else cap.control:SetValue(cap.original,true) end
-      capture=nil;break
-     elseif k==13 then
-      cap.control:SetValue(cap.text);if cap.control.OnCommit then cap.control:OnCommit(cap.text) end
-      capture=nil;break
-     elseif k==8 then cap.text=cap.text:sub(1,math.max(0,#cap.text-1))
-     else
-      local shift=iskeypressed(0x10) or iskeypressed(0xA0) or iskeypressed(0xA1)
-      local char=keyCharacter(k,shift);if char and #cap.text<cap.control.MaxLength then cap.text=cap.text..char end
-     end
-    else
-     if k~=27 then if cap.control then cap.control:SetValue(k) else app:SetKeybind(k) end end
-     capture=nil;break
-    end
+  -- clicking outside a textbox that is being edited commits it; the click still reaches whatever is under the cursor
+  if cap.kind=="text" and click and cap.control.Kind=="textbox" then
+   local r=cap.control._hit
+   if not (r and mx>=r[1] and mx<=r[3] and my>=r[2] and my<=r[4]) then
+    cap.control:SetValue(cap.text);capture=nil;cap=nil
    end
-   cap.keys[k]=held
+  end
+  if cap then
+   for k=8,254 do
+    local held=iskeypressed(k)
+    local generic=k==16 or k==17 or k==18
+    local modifier=generic or (k>=0xA0 and k<=0xA5)
+    -- key capture may bind left/right Shift, Ctrl and Alt; text fields ignore every modifier
+    if held and not cap.keys[k] and not generic and (cap.kind=="key" or not modifier) then
+     if cap.kind=="text" then
+      if k==27 then
+       if cap.control.OnCancel then cap.control:OnCancel() else cap.control:SetValue(cap.original,true) end
+       capture=nil;break
+      elseif k==13 then
+       cap.control:SetValue(cap.text);if cap.control.OnCommit then cap.control:OnCommit(cap.text) end
+       capture=nil;break
+      else
+       applyTextKey(cap,k);cap.repeatKey=k;cap.repeatAt=now+.4
+      end
+     else
+      if k~=27 then if cap.control then cap.control:SetValue(k) else app:SetKeybind(k) end end
+      capture=nil;break
+     end
+    end
+    cap.keys[k]=held
+   end
+   if capture==cap and cap.kind=="text" and cap.repeatKey then
+    if iskeypressed(cap.repeatKey) then
+     if now>=cap.repeatAt then applyTextKey(cap,cap.repeatKey);cap.repeatAt=now+.04 end
+    else cap.repeatKey=nil end
+   end
   end
  end
  local key=active and iskeypressed(app.Keybind)
@@ -1587,7 +1655,7 @@ local function render()
      index=index+1
      local gap,width=c._gap,c._w
      local draw=c.Kind=="island" and renderIsland or renderControl
-     draw(c,contentLeft+c._x*(fullWidth+gap),99+itemY,width*(fullWidth+gap)-gap,c._h,width*(REF_WIDTH+gap)-gap,index)
+     draw(c,contentLeft+c._x*(fullWidth+gap),99+itemY,width*(fullWidth+gap)-gap,c._h,width*(fullWidth+gap)-gap,index)
      if not app.Alive then return end
     end
    end
@@ -1638,6 +1706,15 @@ local function render()
  end
  renderFloatingBoxes()
  for _,e in pairs(pool) do if e.frame~=frame and e.vis then e.d.Visible=false;e.vis=false end end
+ local purge=app._purge
+ for i=#purge,1,-1 do
+  local id=purge[i];purge[i]=nil
+  local n=#id
+  local function mine(k) return type(k)=="string" and k:sub(1,n)==id and not k:sub(n+1,n+1):match("%d") end
+  for k,e in pairs(pool) do if mine(k) then pcall(function() e.d:Remove() end);pool[k]=nil end end
+  for k in pairs(animations) do if mine(k) then animations[k]=nil end end
+  for k in pairs(keyCache) do if mine(k) then keyCache[k]=nil end end
+ end
 end
 connection=run.RenderStepped:Connect(function()
  if not app.Alive then return end

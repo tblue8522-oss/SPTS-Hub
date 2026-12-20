@@ -998,13 +998,19 @@ local function isShown(obj)
 end
 
 -- screen centre of a GuiObject; AbsolutePosition excludes the top bar inset (default 36px)
+-- Calibration (Settings > Session): X/Y scale fixes a Windows display-scaling mismatch between
+-- AbsolutePosition and the cursor (e.g. 125% -> try 0.8 or 1.25), offsets fix a constant shift.
 local function guiCenter(obj)
     local ok, x, y = pcall(function()
         local pos, size = obj.AbsolutePosition, obj.AbsoluteSize
         return pos.X + size.X / 2, pos.Y + size.Y / 2
     end)
     if not ok or not x then return nil end
-    return math.floor(x), math.floor(y + (ui:GetValue("guiInsetY") or 0))
+    local sx = tonumber(ui:GetValue("clickScaleX")) or 1
+    local sy = tonumber(ui:GetValue("clickScaleY")) or 1
+    local ox = tonumber(ui:GetValue("clickOffsetX")) or 0
+    local oy = tonumber(ui:GetValue("guiInsetY")) or 0
+    return math.floor(x * sx + ox + 0.5), math.floor(y * sy + oy + 0.5)
 end
 
 -- mousemoveabs ignores where the Roblox window sits (it lands on the primary monitor), but
@@ -1037,6 +1043,52 @@ local function guiMoveTo(obj)
     local x, y = guiCenter(obj)
     if not x then return false end
     return MouseIO.move(x, y)
+end
+
+-- Click-target marker: a red crosshair drawn where the hub is about to click (Settings > "Show click target").
+-- If the crosshair is not on the real button, AbsolutePosition and the screen disagree: tune the calibration sliders.
+MouseIO.marker = {
+    h = Drawing.new("Line"), v = Drawing.new("Line"), txt = Drawing.new("Text"), untilT = 0,
+}
+for _, l in ipairs({ MouseIO.marker.h, MouseIO.marker.v }) do
+    l.Color = Color3.fromRGB(255, 60, 60); l.Thickness = 2; l.Visible = false
+end
+MouseIO.marker.txt.Size = 14; MouseIO.marker.txt.Outline = true; MouseIO.marker.txt.Center = true
+MouseIO.marker.txt.Color = Color3.fromRGB(255, 220, 220); MouseIO.marker.txt.Visible = false
+function MouseIO.showMarker(x, y, text, seconds)
+    local m = MouseIO.marker
+    pcall(function()
+        m.h.From = Vector2.new(x - 14, y); m.h.To = Vector2.new(x + 14, y); m.h.Visible = true
+        m.v.From = Vector2.new(x, y - 14); m.v.To = Vector2.new(x, y + 14); m.v.Visible = true
+        m.txt.Position = Vector2.new(x, y + 18); m.txt.Text = tostring(text or ""); m.txt.Visible = true
+    end)
+    m.untilT = os.clock() + (seconds or 2)
+    task.spawn(function()
+        task.wait((seconds or 2) + 0.1)
+        if os.clock() >= m.untilT then -- a newer marker extends untilT and hides itself later
+            pcall(function() m.h.Visible = false; m.v.Visible = false; m.txt.Visible = false end)
+        end
+    end)
+end
+
+-- one line with everything needed to tell which coordinate space is off (goes to the log and the Test button)
+function MouseIO.describe(obj, tx, ty)
+    local parts = {}
+    pcall(function()
+        local p, s = obj.AbsolutePosition, obj.AbsoluteSize
+        parts[#parts + 1] = string.format("abs=%.0f,%.0f size=%.0fx%.0f", p.X, p.Y, s.X, s.Y)
+    end)
+    pcall(function()
+        local vp = workspace.CurrentCamera.ViewportSize
+        parts[#parts + 1] = string.format("viewport=%.0fx%.0f", vp.X, vp.Y)
+    end)
+    local mx, my = MouseIO.read()
+    if mx then parts[#parts + 1] = string.format("cursor=%.0f,%.0f", mx, my) end
+    if tx then parts[#parts + 1] = string.format("target=%d,%d", tx, ty) end
+    parts[#parts + 1] = string.format("scaleX=%s scaleY=%s offX=%s offY=%s",
+        tostring(ui:GetValue("clickScaleX")), tostring(ui:GetValue("clickScaleY")),
+        tostring(ui:GetValue("clickOffsetX")), tostring(ui:GetValue("guiInsetY")))
+    return table.concat(parts, " | ")
 end
 
 -- Our own overlays (hub window, stats box) can sit above a game button and swallow the click:
@@ -1122,6 +1174,8 @@ local function guiClick(obj)
             return false
         end
 
+        if ui:GetValue("showClickMarker") == true then MouseIO.showMarker(x, y, tostring(obj.Name), 2.5) end
+
         -- Move away, then approach the centre so Roblox receives a fresh hover.
         local movedAway = MouseIO.move(x - 6, y - 5)
         task.wait(0.08)
@@ -1138,7 +1192,7 @@ local function guiClick(obj)
                 "SAFE BLOCK: cursor mismatch for %s (target=%d,%d cursor=%s,%s)",
                 tostring(obj.Name), x, y, tostring(mx), tostring(my)
             )
-            dbg(msg)
+            dbg(msg .. " | " .. MouseIO.describe(obj, x, y))
             clickResult(false, msg)
             return false
         end
@@ -1166,7 +1220,8 @@ local function guiClick(obj)
         task.wait(0.12)
         dbg("guiClick " .. tostring(obj.Name) .. " at " .. x .. "," .. y
             .. " cursor=" .. tostring(mx) .. "," .. tostring(my)
-            .. " arrived=" .. tostring(arrived) .. " movedAway=" .. tostring(movedAway))
+            .. " arrived=" .. tostring(arrived) .. " movedAway=" .. tostring(movedAway)
+            .. " | " .. MouseIO.describe(obj, x, y))
         clickResult(true, "clicked " .. tostring(obj.Name))
         return true
     end)
@@ -2918,6 +2973,48 @@ sessIsland:AddToggle({ Title = "Auto focus Roblox window", Flag = "autoFocus", D
 sessIsland:AddButton({ Title = "Server Hop (emptiest server)", Callback = serverHop })
 sessIsland:AddSlider({ Title = "GUI click Y offset", Flag = "guiInsetY",
     Min = -60, Max = 80, Step = 1, Default = 0, Suffix = " px" })
+-- Click calibration: if the hub clicks next to the tier buttons, use "Test click target" (cursor + red cross
+-- show where the hub thinks the button is) and adjust these until the cross sits on the real button.
+sessIsland:AddSlider({ Title = "Click X scale", Flag = "clickScaleX", Min = 0.5, Max = 2, Step = 0.01, Default = 1,
+    Description = "Windows display scaling fix (125%: try 0.8 or 1.25)" })
+sessIsland:AddSlider({ Title = "Click Y scale", Flag = "clickScaleY", Min = 0.5, Max = 2, Step = 0.01, Default = 1 })
+sessIsland:AddSlider({ Title = "Click X offset", Flag = "clickOffsetX", Min = -100, Max = 100, Step = 1, Default = 0, Suffix = " px" })
+sessIsland:AddToggle({ Title = "Show click target", Flag = "showClickMarker", Default = false,
+    Description = "Red cross where the hub is about to click" })
+sessIsland:AddButton({ Title = "Test click target (no click)", ButtonText = "Test",
+    Description = "Equip the chain and open its tier menu first",
+    Callback = function()
+        local target, label
+        for _, kind in ipairs({ "chain", "db", "weight" }) do
+            for i, b in ipairs(tierButtons(kind)) do
+                if isShown(b) then target, label = b, kind .. " tier " .. i; break end
+            end
+            if target then break end
+        end
+        if not target then
+            local pg = LocalPlayer:FindFirstChild("PlayerGui")
+            local ig = pg and pg:FindFirstChild("IntroGui")
+            local btn = ig and ig:FindFirstChild("PlayBtn")
+            if btn and isShown(btn) then target, label = btn, "PlayBtn" end
+        end
+        if not target then
+            ui:Notify({ Title = "Click test", Content = "No tier button on screen: open the tier menu first", Type = "warning", Duration = 6 })
+            return
+        end
+        local summary
+        withOverlaysHidden(function()
+            local x, y = guiCenter(target)
+            if not x then summary = "could not read button position"; return end
+            MouseIO.showMarker(x, y, label, 7)
+            local arrived = MouseIO.move(x, y)
+            task.wait(0.2)
+            local mx, my = MouseIO.read()
+            dbg("click test " .. label .. " arrived=" .. tostring(arrived) .. " | " .. MouseIO.describe(target, x, y))
+            summary = string.format("target %d,%d | cursor %s,%s", x, y, tostring(mx and math.floor(mx)), tostring(my and math.floor(my)))
+            task.wait(5) -- hub window stays hidden so the real button can be compared with the cross and the cursor
+        end)
+        ui:Notify({ Title = "Click test", Content = summary or "done", Duration = 8 })
+    end })
 sessIsland:AddButton({ Title = "Save Config Now", Callback = function()
     pcall(function() ui:SaveConfig() end)
     ui:Notify({ Title = "Config", Content = "Saved (needs writefile in Matcha)" })
@@ -2942,7 +3039,7 @@ end)
 -- Config (JDUI built-in + custom state)
 -- ============================================================
 ui:SetConfig("SPTS_Hub")
-for _, f in ipairs({ "autoProg", "autoQuest", "rotation", "antiAfk", "autoPlay", "fleeLowHp", "fleePlayers", "fleePlayersKill", "fleeRange", "autoSkills", "mainTrain", "sideTrain", "guiInsetY", "autoFocus", "userGuard", "safeBT", "autoSpend", "noclip" }) do
+for _, f in ipairs({ "autoProg", "autoQuest", "rotation", "antiAfk", "autoPlay", "fleeLowHp", "fleePlayers", "fleePlayersKill", "fleeRange", "autoSkills", "mainTrain", "sideTrain", "guiInsetY", "clickScaleX", "clickScaleY", "clickOffsetX", "showClickMarker", "autoFocus", "userGuard", "safeBT", "autoSpend", "noclip" }) do
     dbg("flag " .. f .. " = " .. tostring(ui:GetValue(f)))
 end
 
@@ -3267,6 +3364,7 @@ task.spawn(function()
     dbg("unloading")
     pcall(Util.writeStats, true)
     for _, t in pairs(banner) do pcall(function() t:Remove() end) end
+    for _, k in ipairs({ "h", "v", "txt" }) do pcall(function() MouseIO.marker[k]:Remove() end) end
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     pcall(stopMove)
     state.lockedPos = nil

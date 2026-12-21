@@ -1016,19 +1016,53 @@ function MouseIO.read()
     local ok, mx, my = pcall(function() return MouseIO.obj.X, MouseIO.obj.Y end)
     if ok and type(mx) == "number" and type(my) == "number" then return mx, my end
 end
+-- Steering with feedback. Two things made the old loop overshoot ("cursor goes crazy"): it re-read the
+-- cursor after a fixed 0.03 s, so at low FPS it still saw the OLD position and sent the same move twice,
+-- and it assumed 1 command pixel = 1 reported pixel (Windows scaling / pointer acceleration break that).
+-- Now: wait until the reported position actually changes, learn the real gain from each move, damp the
+-- step, and give up cleanly if the cursor diverges instead of flinging it around.
+MouseIO.gainX, MouseIO.gainY = 1, 1
 function MouseIO.move(tx, ty)
     local mx, my = MouseIO.read()
     if not mx or typeof(mousemoverel) ~= "function" then
         if typeof(mousemoveabs) == "function" then pcall(mousemoveabs, tx, ty) end
         return false
     end
-    for _ = 1, 12 do
+    local best = math.huge
+    local worse = 0
+    for _ = 1, 16 do
         local dx, dy = tx - mx, ty - my
         if math.abs(dx) <= 1 and math.abs(dy) <= 1 then return true end
-        pcall(mousemoverel, math.floor(dx + 0.5), math.floor(dy + 0.5))
-        task.wait(0.03)
-        mx, my = MouseIO.read()
-        if not mx then return false end
+        local err = math.abs(dx) + math.abs(dy)
+        if err < best - 0.5 then best, worse = err, 0 else worse = worse + 1 end
+        if worse >= 3 or (err <= 4 and worse >= 1) then -- not getting closer (or already as close as rounding allows): stop
+            return math.abs(tx - mx) <= 3 and math.abs(ty - my) <= 3
+        end
+        local gx, gy = math.max(MouseIO.gainX, 0.2), math.max(MouseIO.gainY, 0.2)
+        -- damped step (80% of the remaining distance, in command pixels); never more than 400 px at once
+        local cx = math.max(-400, math.min(400, math.floor(dx * 0.8 / gx + (dx > 0 and 0.5 or -0.5))))
+        local cy = math.max(-400, math.min(400, math.floor(dy * 0.8 / gy + (dy > 0 and 0.5 or -0.5))))
+        if cx == 0 and dx ~= 0 then cx = dx > 0 and 1 or -1 end
+        if cy == 0 and dy ~= 0 then cy = dy > 0 and 1 or -1 end
+        pcall(mousemoverel, cx, cy)
+        -- wait for GetMouse to report a new position (max ~0.25 s), then a short settle
+        local t0, nx, ny = os.clock(), mx, my
+        repeat
+            task.wait(0.02)
+            nx, ny = MouseIO.read()
+            if not nx then return false end
+        until nx ~= mx or ny ~= my or os.clock() - t0 > 0.25
+        task.wait(0.02)
+        nx, ny = MouseIO.read()
+        if not nx then return false end
+        -- measured gain (reported px per command px), smoothed; ignore tiny moves where rounding dominates
+        if math.abs(cx) >= 8 and (nx - mx) * cx > 0 then
+            MouseIO.gainX = MouseIO.gainX * 0.5 + math.min(4, (nx - mx) / cx) * 0.5
+        end
+        if math.abs(cy) >= 8 and (ny - my) * cy > 0 then
+            MouseIO.gainY = MouseIO.gainY * 0.5 + math.min(4, (ny - my) / cy) * 0.5
+        end
+        mx, my = nx, ny
     end
     return math.abs(tx - mx) <= 3 and math.abs(ty - my) <= 3
 end
@@ -1043,11 +1077,37 @@ end
 -- Our own overlays (hub window, stats box) can sit above a game button and swallow the click:
 -- hide them for the duration of a click and bring them back afterwards.
 local overlayHide, overlayShow -- assigned once the stats box exists
+-- The old version hid the menu, waited 0.3 s and reopened it around EVERY click/key press, and the farm loops
+-- retry every 0.3 s, so the menu flickered open/closed non-stop. Now the overlays are hidden once and stay
+-- hidden while actions keep coming; they come back after 2 s without any (or at once if the farm is stopped).
+local Overlay = { depth = 0, saved = nil, token = 0 }
 local function withOverlaysHidden(fn)
-    local restore = overlayHide and overlayHide() or nil
-    if restore then task.wait(0.3) end -- let the window fade out before the cursor goes there
+    Overlay.token = Overlay.token + 1 -- cancels a pending "show again"
+    Overlay.depth = Overlay.depth + 1
+    if not Overlay.saved then
+        local st = overlayHide and overlayHide() or nil
+        if st then
+            Overlay.saved = st
+            task.wait(0.3) -- let the window fade out before the cursor goes there (first action of a burst only)
+        end
+    end
     local ok, res = pcall(fn)
-    if restore and overlayShow then pcall(overlayShow, restore) end
+    Overlay.depth = Overlay.depth - 1
+    local token = Overlay.token
+    task.spawn(function()
+        local t0 = os.clock()
+        while ui.Alive do
+            task.wait(0.25)
+            if Overlay.token ~= token then return end -- another action started: stay hidden
+            local farming = isOn("smartFarm") or isOn("autoKill")
+            if Overlay.depth == 0 and (os.clock() - t0 >= 2 or not farming) then break end
+        end
+        if Overlay.token == token and Overlay.depth == 0 and Overlay.saved then
+            local st = Overlay.saved
+            Overlay.saved = nil
+            if overlayShow then pcall(overlayShow, st) end
+        end
+    end)
     if not ok then error(res) end
     return res
 end
@@ -1097,6 +1157,12 @@ local function guiClick(obj)
     if typeof(isrbxactive) == "function" and not isrbxactive() then clickResult(false, "FAILED " .. tostring(obj.Name) .. ": window not in focus"); return false end
     if not isShown(obj) then clickResult(false, "FAILED " .. tostring(obj.Name) .. ": button not visible"); return false end
     if not MouseIO.waitIdle(4) then clickResult(false, "click postponed: you are using mouse/keyboard"); return false end
+    -- after a failed attempt wait before trying the same button again (the farm loop retries every 0.3 s)
+    MouseIO.cool = MouseIO.cool or {}
+    local coolKey = tostring(obj.Name)
+    if MouseIO.cool[coolKey] and os.clock() < MouseIO.cool[coolKey] then
+        return false
+    end
     return withOverlaysHidden(function()
     local x, y = guiCenter(obj)
     if not x then return false end
@@ -1105,6 +1171,17 @@ local function guiClick(obj)
     task.wait(0.06)
     local arrived = MouseIO.move(x, y)
     task.wait(0.15)
+    -- NEVER click unless the cursor really is on the target: this is what sent clicks to random places
+    local cx, cy = MouseIO.read()
+    local onTarget = cx ~= nil and math.abs(cx - x) <= 4 and math.abs(cy - y) <= 4
+    if not onTarget then
+        MouseIO.cool[coolKey] = os.clock() + 3
+        local msg = string.format("SAFE BLOCK: cursor not on %s (target=%d,%d cursor=%s,%s gain=%.2f,%.2f)",
+            coolKey, x, y, tostring(cx and math.floor(cx)), tostring(cy and math.floor(cy)), MouseIO.gainX, MouseIO.gainY)
+        dbg(msg)
+        clickResult(false, msg)
+        return false
+    end
     if typeof(mouse1press) == "function" and typeof(mouse1release) == "function" then
         pcall(mouse1press)
         task.wait(0.09)

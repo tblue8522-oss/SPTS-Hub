@@ -997,14 +997,27 @@ local function isShown(obj)
     return ok and inside == true
 end
 
--- screen centre of a GuiObject; AbsolutePosition excludes the top bar inset (default 36px)
+-- The script cannot read the screen, but the offset it has to correct is the Roblox top bar: AbsolutePosition
+-- is measured below it, the cursor position is not. Ask the engine for its height instead of a hand-set number.
+-- "Auto click offset" (default on) uses GuiService:GetGuiInset().Y (36 if the VM cannot answer) and the old
+-- "GUI click Y offset" slider becomes a fine adjustment on top. Turn it off to use only the slider as before.
+local function guiInsetAuto()
+    local v
+    pcall(function() v = game:GetService("GuiService"):GetGuiInset().Y end)
+    if type(v) ~= "number" or v <= 0 or v > 120 then v = 36 end
+    return v
+end
+
+-- screen centre of a GuiObject; AbsolutePosition excludes the top bar inset
 local function guiCenter(obj)
     local ok, x, y = pcall(function()
         local pos, size = obj.AbsolutePosition, obj.AbsoluteSize
         return pos.X + size.X / 2, pos.Y + size.Y / 2
     end)
     if not ok or not x then return nil end
-    return math.floor(x), math.floor(y + (ui:GetValue("guiInsetY") or 0))
+    local off = ui:GetValue("guiInsetY") or 0
+    if ui:GetValue("autoInset") ~= false then off = guiInsetAuto() + (ui:GetValue("clickFineY") or 0) end
+    return math.floor(x), math.floor(y + off)
 end
 
 -- mousemoveabs ignores where the Roblox window sits (it lands on the primary monitor), but
@@ -2911,7 +2924,12 @@ end })
 sessIsland:AddToggle({ Title = "Auto focus Roblox window", Flag = "autoFocus", Default = true,
     Description = "While farming, clicks an empty spot in the Roblox window when it lost focus" })
 sessIsland:AddButton({ Title = "Server Hop (emptiest server)", Callback = serverHop })
-sessIsland:AddSlider({ Title = "GUI click Y offset", Flag = "guiInsetY",
+sessIsland:AddToggle({ Title = "Auto click offset", Flag = "autoInset", Default = true,
+    Description = "Adds the Roblox top bar height to every click (read from the game, 36 px if unknown)" })
+sessIsland:AddSlider({ Title = "Click fine adjust (auto mode)", Flag = "clickFineY",
+    Min = -40, Max = 40, Step = 1, Default = 0, Suffix = " px",
+    Description = "+ moves clicks down, - up. Only if Auto click offset still lands off the button" })
+sessIsland:AddSlider({ Title = "GUI click Y offset (manual mode)", Flag = "guiInsetY",
     Min = -60, Max = 80, Step = 1, Default = 0, Suffix = " px" })
 sessIsland:AddButton({ Title = "Save Config Now", Callback = function()
     pcall(function() ui:SaveConfig() end)
@@ -2937,9 +2955,11 @@ end)
 -- Config (JDUI built-in + custom state)
 -- ============================================================
 ui:SetConfig("SPTS_Hub")
-for _, f in ipairs({ "autoProg", "autoQuest", "rotation", "antiAfk", "autoPlay", "fleeLowHp", "fleePlayers", "fleePlayersKill", "fleeRange", "autoSkills", "mainTrain", "sideTrain", "guiInsetY", "autoFocus", "userGuard", "safeBT", "autoSpend", "noclip" }) do
+for _, f in ipairs({ "autoProg", "autoQuest", "rotation", "antiAfk", "autoPlay", "fleeLowHp", "fleePlayers", "fleePlayersKill", "fleeRange", "autoSkills", "mainTrain", "sideTrain", "guiInsetY", "autoInset", "clickFineY", "autoFocus", "userGuard", "safeBT", "autoSpend", "noclip" }) do
     dbg("flag " .. f .. " = " .. tostring(ui:GetValue(f)))
 end
+dbg("click offset: auto=" .. tostring(ui:GetValue("autoInset") ~= false) .. " engine inset=" .. tostring(guiInsetAuto())
+    .. " fine=" .. tostring(ui:GetValue("clickFineY")) .. " manual=" .. tostring(ui:GetValue("guiInsetY")))
 
 -- ============================================================
 -- Unload: runs when the UI is closed ("Yes, unload") or a newer copy of the script starts

@@ -2994,6 +2994,8 @@ sessIsland:AddButton({ Title = "Calibrate mouse now", ButtonText = "Calibrate",
         MouseCal.run(true)
         ui:Notify({ Title = "Mouse calibration", Content = MouseCal.info:sub(1, 120), Duration = 8 })
     end })
+sessIsland:AddToggle({ Title = "Mouse debug overlay", Flag = "mouseDebug", Default = false,
+    Description = "Red = where GetMouse says the cursor is, green/yellow = button, orange = click target. Take a photo of it" })
 sessIsland:AddToggle({ Title = "Auto click offset", Flag = "autoInset", Default = true,
     Description = "Adds the Roblox top bar height to every click (read from the game, 36 px if unknown)" })
 sessIsland:AddSlider({ Title = "Click fine adjust (auto mode)", Flag = "clickFineY",
@@ -3345,6 +3347,80 @@ task.spawn(function()
             dbg("autoFocus click, arrived=" .. tostring(arrived) .. " rbxActive now=" .. tostring(isrbxactive and isrbxactive()))
         end)
     end
+end)
+
+-- Mouse debug overlay (Settings > Session > "Mouse debug overlay"): draws, in the same space as the status banner,
+-- where the script THINKS things are, so one photo of the screen shows which coordinate space is off:
+--   RED    cross = where GetMouse() says the cursor is   -> should sit exactly under the real cursor
+--   GREEN  cross = centre of the first tier button from AbsolutePosition alone -> should sit on the button
+--   YELLOW cross = same + top bar inset
+--   ORANGE cross = the click target the script steers the cursor to (mouse space, scaled)
+local dbgDraw = { lines = {}, texts = {} }
+local function dbgCross(i, x, y, color, label, labelDy)
+    local l1, l2, t = dbgDraw.lines[i * 2 - 1], dbgDraw.lines[i * 2], dbgDraw.texts[i]
+    if not l1 then
+        l1, l2, t = Drawing.new("Line"), Drawing.new("Line"), Drawing.new("Text")
+        l1.Thickness = 2; l2.Thickness = 2
+        t.Size = 13; t.Outline = true; t.Center = true
+        dbgDraw.lines[i * 2 - 1], dbgDraw.lines[i * 2], dbgDraw.texts[i] = l1, l2, t
+    end
+    if not x then l1.Visible = false; l2.Visible = false; t.Visible = false; return end
+    l1.Color = color; l2.Color = color; t.Color = color
+    l1.From = Vector2.new(x - 16, y); l1.To = Vector2.new(x + 16, y)
+    l2.From = Vector2.new(x, y - 16); l2.To = Vector2.new(x, y + 16)
+    t.Position = Vector2.new(x, y + (labelDy or 18)); t.Text = label
+    l1.Visible = true; l2.Visible = true; t.Visible = true
+end
+local function dbgOverlayHide()
+    for i = 1, 4 do dbgCross(i, nil) end
+    if dbgDraw.info then dbgDraw.info.Visible = false end
+end
+task.spawn(function()
+    while ui.Alive do
+        task.wait(0.05)
+        if ui:GetValue("mouseDebug") ~= true then
+            if dbgDraw.shown then dbgDraw.shown = false; pcall(dbgOverlayHide) end
+        else
+            dbgDraw.shown = true
+            pcall(function()
+                local mx, my = MouseIO.read()
+                dbgCross(1, mx, my, Color3.fromRGB(255, 50, 50), string.format("GetMouse %d,%d", mx or 0, my or 0), -34)
+                local target
+                for _, kind in ipairs({ "chain", "db", "weight" }) do
+                    for _, b in ipairs(tierButtons(kind)) do
+                        if isShown(b) then target = b; break end
+                    end
+                    if target then break end
+                end
+                if target then
+                    local p, s = target.AbsolutePosition, target.AbsoluteSize
+                    local ax, ay = p.X + s.X / 2, p.Y + s.Y / 2
+                    local inset = guiInsetAuto()
+                    dbgCross(2, ax, ay, Color3.fromRGB(60, 255, 60), string.format("Abs %d,%d", ax, ay), 18)
+                    dbgCross(3, ax, ay + inset, Color3.fromRGB(255, 240, 60), string.format("Abs+inset(%d) %d,%d", inset, ax, ay + inset), 34)
+                    local tx, ty = guiCenter(target)
+                    dbgCross(4, tx, ty, Color3.fromRGB(255, 150, 40), string.format("target %d,%d", tx or 0, ty or 0), 50)
+                else
+                    for i = 2, 4 do dbgCross(i, nil) end
+                end
+                if not dbgDraw.info then
+                    dbgDraw.info = Drawing.new("Text")
+                    dbgDraw.info.Size = 14; dbgDraw.info.Outline = true; dbgDraw.info.Color = Color3.fromRGB(255, 255, 255)
+                end
+                local vs = workspace.CurrentCamera.ViewportSize
+                dbgDraw.info.Position = Vector2.new(12, vs.Y - 70)
+                dbgDraw.info.Text = string.format("viewport %dx%d | mouse scale %.2f (%s) | inset %s fine %s | gain %.2f,%.2f\n%s",
+                    vs.X, vs.Y, MouseCal.scale(), ui:GetValue("autoScale") == false and "manual" or "auto",
+                    tostring(guiInsetAuto()), tostring(ui:GetValue("clickFineY")), MouseIO.gainX, MouseIO.gainY,
+                    MouseCal.info:sub(1, 150))
+                dbgDraw.info.Visible = true
+            end)
+        end
+    end
+    pcall(dbgOverlayHide)
+    for _, d in pairs(dbgDraw.lines) do pcall(function() d:Remove() end) end
+    for _, d in pairs(dbgDraw.texts) do pcall(function() d:Remove() end) end
+    if dbgDraw.info then pcall(function() dbgDraw.info:Remove() end) end
 end)
 
 task.spawn(function()

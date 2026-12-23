@@ -1026,10 +1026,11 @@ local function guiCenter(obj)
         return pos.X + size.X / 2, pos.Y + size.Y / 2
     end)
     if not ok or not x then return nil end
+    -- Measured on a real screen (125% display scaling): GetMouse == 1.25 * AbsolutePosition on both axes and NO top
+    -- bar inset is involved (the guessed +36 px made clicks land below the button), so the inset defaults to 0.
     local s = MouseCal.scale()
-    local inset, fine = ui:GetValue("guiInsetY") or 0, 0
-    if ui:GetValue("autoInset") ~= false then inset, fine = guiInsetAuto(), (ui:GetValue("clickFineY") or 0) end
-    return math.floor(x * s + 0.5), math.floor((y + inset) * s + fine + 0.5)
+    local inset = ui:GetValue("clickOffsetY") or 0
+    return math.floor(x * s + 0.5), math.floor((y + inset) * s + 0.5)
 end
 
 -- mousemoveabs ignores where the Roblox window sits (it lands on the primary monitor), but
@@ -1092,50 +1093,49 @@ function MouseIO.move(tx, ty)
     return math.abs(tx - mx) <= 3 and math.abs(ty - my) <= 3
 end
 
--- Measure the mouse-space / GUI-space ratio: slam the cursor into both screen corners (relative moves clamp at
--- the screen edge, no clicks), take the width GetMouse reports between them and compare it with the GUI width
--- (ViewportSize.X). The result is snapped to a standard Windows scale (1, 1.25, 1.5 ...) when it is within 2.5%;
--- anything implausible is rejected and the scale stays 1. This assumes the Roblox window fills the screen (maximized /
--- fullscreen) on a single monitor; with a smaller window or several monitors turn "Auto mouse scale" off and set
--- "Click scale (manual mode)" to the Windows scaling (125% -> 1.25).
+-- Mouse scale = screen space (ViewportSize, Drawing, GetMouse: all agree) divided by the GUI space AbsolutePosition
+-- is reported in. With Windows display scaling the GUI space is the "logical" one, e.g. 1536x864 at 125% on a
+-- 1920x1080 screen. The GUI's own size is read from the PlayerGui ScreenGuis (the biggest AbsoluteSize.X), the result
+-- is snapped to a standard Windows scale (1, 1.25, 1.5 ...) within 2.5% and rejected otherwise (scale stays 1).
+-- No cursor movement is needed. If this cannot be read on your setup use "Calibrate from cursor" (settings), which
+-- measures it from where you put the cursor, or set "Click scale (manual mode)" by hand (125% -> 1.25).
 local KNOWN_SCALES = { 1, 1.1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3 }
+function MouseCal.snap(raw)
+    local best, bestErr = raw, math.huge
+    for _, k in ipairs(KNOWN_SCALES) do
+        local e = math.abs(raw / k - 1)
+        if e < bestErr then best, bestErr = k, e end
+    end
+    if bestErr <= 0.025 then return best, true end
+    return raw, false
+end
 function MouseCal.run(force)
     if MouseCal.running or (MouseCal.done and not force) then return MouseCal.s end
     MouseCal.running = true
     local ok, err = pcall(function()
-        if typeof(mousemoverel) ~= "function" then MouseCal.info = "no mousemoverel"; return end
         local vp = workspace.CurrentCamera.ViewportSize
-        local function slam(sign)
-            for _ = 1, 10 do pcall(mousemoverel, sign * 2500, sign * 2500); task.wait(0.03) end
-            task.wait(0.25)
-            return MouseIO.read()
+        local guiW, nGuis = 0, 0
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        for _, g in ipairs(pg and pg:GetChildren() or {}) do
+            local okS, w = pcall(function() return g.AbsoluteSize.X end)
+            if okS and type(w) == "number" and w > 0 then nGuis = nGuis + 1; guiW = math.max(guiW, w) end
         end
-        local brx, bry = slam(1)
-        local tlx, tly = slam(-1)
-        if not (brx and tlx) then MouseCal.info = "GetMouse unavailable"; return end
-        local width = brx - tlx
-        local raw = width / vp.X
-        local best, bestErr = nil, math.huge
-        for _, k in ipairs(KNOWN_SCALES) do
-            local e = math.abs(raw / k - 1)
-            if e < bestErr then best, bestErr = k, e end
-        end
-        local line = string.format("slam TL=%.0f,%.0f BR=%.0f,%.0f width=%.0f viewport=%.0fx%.0f raw=%.3f gain=%.2f,%.2f",
-            tlx, tly, brx, bry, width, vp.X, vp.Y, raw, MouseIO.gainX, MouseIO.gainY)
-        if width > 100 and bestErr <= 0.025 then
-            MouseCal.s = best
-            MouseCal.info = string.format("scale %.2f (%s)", best, line)
+        if guiW <= 0 then MouseCal.s = 1; MouseCal.info = "REJECTED, no ScreenGui AbsoluteSize (use Calibrate from cursor)"; return end
+        local raw = vp.X / guiW
+        local snapped, good = MouseCal.snap(raw)
+        local line = string.format("viewport=%.0fx%.0f guiWidth=%.0f (%d guis) raw=%.3f", vp.X, vp.Y, guiW, nGuis, raw)
+        if good then
+            MouseCal.s = snapped
+            MouseCal.info = string.format("scale %.2f (%s)", snapped, line)
         else
             MouseCal.s = 1
             MouseCal.info = "REJECTED, scale stays 1 (" .. line .. ")"
         end
-        dbg("mouse calibration: " .. MouseCal.info)
-        -- leave the cursor in the middle of the screen instead of in a corner
-        MouseIO.move(math.floor((tlx + brx) / 2), math.floor((tly + bry) / 2))
     end)
     MouseCal.done = true
     MouseCal.running = false
-    if not ok then MouseCal.info = "error: " .. tostring(err); dbg("mouse calibration " .. MouseCal.info) end
+    if not ok then MouseCal.s = 1; MouseCal.info = "error: " .. tostring(err) end
+    dbg("mouse calibration: " .. MouseCal.info)
     return MouseCal.s
 end
 
@@ -2984,25 +2984,62 @@ end })
 sessIsland:AddToggle({ Title = "Auto focus Roblox window", Flag = "autoFocus", Default = true,
     Description = "While farming, clicks an empty spot in the Roblox window when it lost focus" })
 sessIsland:AddButton({ Title = "Server Hop (emptiest server)", Callback = serverHop })
-sessIsland:AddToggle({ Title = "Auto mouse scale", Flag = "autoScale", Default = true,
-    Description = "Measures the mouse/GUI ratio (Windows display scaling, e.g. 125%) on the first click" })
-sessIsland:AddSlider({ Title = "Click scale (manual mode)", Flag = "clickScale",
+local autoScaleCtl = sessIsland:AddToggle({ Title = "Auto mouse scale", Flag = "autoScale", Default = true,
+    Description = "Reads the GUI size to get the display scaling (125% -> 1.25). Off = use the manual scale below" })
+local clickScaleCtl = sessIsland:AddSlider({ Title = "Click scale (manual mode)", Flag = "clickScale",
     Min = 0.5, Max = 3, Step = 0.05, Default = 1, Description = "Only used when Auto mouse scale is off. 125% -> 1.25" })
-sessIsland:AddButton({ Title = "Calibrate mouse now", ButtonText = "Calibrate",
-    Description = "Moves the cursor to both screen corners (no clicks) and measures the scale",
+sessIsland:AddButton({ Title = "Detect scale now", ButtonText = "Detect",
+    Description = "Re-reads the scale from the GUI size (no cursor movement)",
     Callback = function()
         MouseCal.run(true)
-        ui:Notify({ Title = "Mouse calibration", Content = MouseCal.info:sub(1, 120), Duration = 8 })
+        ui:Notify({ Title = "Mouse scale", Content = MouseCal.info:sub(1, 120), Duration = 8 })
+    end })
+sessIsland:AddButton({ Title = "Calibrate from cursor", ButtonText = "Start",
+    Description = "Open a tier menu, press Start, then put the cursor on the CENTER of the first tier button within 6 s",
+    Callback = function()
+        local target
+        for _, kind in ipairs({ "chain", "db", "weight" }) do
+            for _, b in ipairs(tierButtons(kind)) do
+                if isShown(b) then target = b; break end
+            end
+            if target then break end
+        end
+        if not target then
+            ui:Notify({ Title = "Calibrate from cursor", Content = "Open a tier menu first (equip the chain)", Duration = 6 })
+            return
+        end
+        local msg
+        withOverlaysHidden(function() -- the hub window hides so the button is visible
+            task.wait(6.5)
+            local mx, my = MouseIO.read()
+            local okP, ax, ay = pcall(function()
+                local p, sz = target.AbsolutePosition, target.AbsoluteSize
+                return p.X + sz.X / 2, p.Y + sz.Y / 2
+            end)
+            if not (mx and okP and ax and ax > 50 and ay > 50) then msg = "could not read cursor or button"; return end
+            local sx, sy = mx / ax, my / ay
+            local avg = (sx + sy) / 2
+            if math.abs(sx - sy) / avg > 0.08 or avg < 0.8 or avg > 3.2 then
+                msg = string.format("inconsistent: x=%.3f y=%.3f (cursor %d,%d button %d,%d). Put the cursor on the button centre and retry",
+                    sx, sy, mx, my, ax, ay)
+                return
+            end
+            local snapped, good = MouseCal.snap(avg)
+            local s = good and snapped or (math.floor(avg * 20 + 0.5) / 20)
+            MouseCal.s, MouseCal.done = s, true
+            MouseCal.info = string.format("from cursor: scale %.2f (x=%.3f y=%.3f)", s, sx, sy)
+            pcall(function() autoScaleCtl:SetValue(false) end) -- keep it manual so it survives the next session
+            pcall(function() clickScaleCtl:SetValue(s) end)
+            msg = MouseCal.info
+        end)
+        dbg("calibrate from cursor: " .. tostring(msg))
+        ui:Notify({ Title = "Calibrate from cursor", Content = tostring(msg):sub(1, 120), Duration = 9 })
     end })
 sessIsland:AddToggle({ Title = "Mouse debug overlay", Flag = "mouseDebug", Default = false,
-    Description = "Red = where GetMouse says the cursor is, green/yellow = button, orange = click target. Take a photo of it" })
-sessIsland:AddToggle({ Title = "Auto click offset", Flag = "autoInset", Default = true,
-    Description = "Adds the Roblox top bar height to every click (read from the game, 36 px if unknown)" })
-sessIsland:AddSlider({ Title = "Click fine adjust (auto mode)", Flag = "clickFineY",
-    Min = -40, Max = 40, Step = 1, Default = 0, Suffix = " px",
-    Description = "+ moves clicks down, - up. Only if Auto click offset still lands off the button" })
-sessIsland:AddSlider({ Title = "GUI click Y offset (manual mode)", Flag = "guiInsetY",
-    Min = -60, Max = 80, Step = 1, Default = 0, Suffix = " px" })
+    Description = "Red = where GetMouse says the cursor is, green = button, orange = click target. Take a photo of it" })
+sessIsland:AddSlider({ Title = "GUI click Y offset", Flag = "clickOffsetY",
+    Min = -60, Max = 80, Step = 1, Default = 0, Suffix = " px",
+    Description = "Normally 0. + moves clicks down, - up (in GUI px, scaled like the rest)" })
 sessIsland:AddButton({ Title = "Save Config Now", Callback = function()
     pcall(function() ui:SaveConfig() end)
     ui:Notify({ Title = "Config", Content = "Saved (needs writefile in Matcha)" })
@@ -3027,11 +3064,10 @@ end)
 -- Config (JDUI built-in + custom state)
 -- ============================================================
 ui:SetConfig("SPTS_Hub")
-for _, f in ipairs({ "autoProg", "autoQuest", "rotation", "antiAfk", "autoPlay", "fleeLowHp", "fleePlayers", "fleePlayersKill", "fleeRange", "autoSkills", "mainTrain", "sideTrain", "guiInsetY", "autoInset", "clickFineY", "autoScale", "clickScale", "autoFocus", "userGuard", "safeBT", "autoSpend", "noclip" }) do
+for _, f in ipairs({ "autoProg", "autoQuest", "rotation", "antiAfk", "autoPlay", "fleeLowHp", "fleePlayers", "fleePlayersKill", "fleeRange", "autoSkills", "mainTrain", "sideTrain", "clickOffsetY", "autoScale", "clickScale", "autoFocus", "userGuard", "safeBT", "autoSpend", "noclip" }) do
     dbg("flag " .. f .. " = " .. tostring(ui:GetValue(f)))
 end
-dbg("click offset: autoScale=" .. tostring(ui:GetValue("autoScale") ~= false) .. " auto=" .. tostring(ui:GetValue("autoInset") ~= false) .. " engine inset=" .. tostring(guiInsetAuto())
-    .. " fine=" .. tostring(ui:GetValue("clickFineY")) .. " manual=" .. tostring(ui:GetValue("guiInsetY")))
+dbg("click offset: autoScale=" .. tostring(ui:GetValue("autoScale") ~= false) .. " scale=" .. tostring(ui:GetValue("clickScale")) .. " offsetY=" .. tostring(ui:GetValue("clickOffsetY")))
 
 -- ============================================================
 -- Unload: runs when the UI is closed ("Yes, unload") or a newer copy of the script starts
@@ -3409,9 +3445,9 @@ task.spawn(function()
                 end
                 local vs = workspace.CurrentCamera.ViewportSize
                 dbgDraw.info.Position = Vector2.new(12, vs.Y - 70)
-                dbgDraw.info.Text = string.format("viewport %dx%d | mouse scale %.2f (%s) | inset %s fine %s | gain %.2f,%.2f\n%s",
+                dbgDraw.info.Text = string.format("viewport %dx%d | mouse scale %.2f (%s) | offsetY %s | gain %.2f,%.2f\n%s",
                     vs.X, vs.Y, MouseCal.scale(), ui:GetValue("autoScale") == false and "manual" or "auto",
-                    tostring(guiInsetAuto()), tostring(ui:GetValue("clickFineY")), MouseIO.gainX, MouseIO.gainY,
+                    tostring(ui:GetValue("clickOffsetY")), MouseIO.gainX, MouseIO.gainY,
                     MouseCal.info:sub(1, 150))
                 dbgDraw.info.Visible = true
             end)

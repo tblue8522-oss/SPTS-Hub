@@ -1008,16 +1008,28 @@ local function guiInsetAuto()
     return v
 end
 
--- screen centre of a GuiObject; AbsolutePosition excludes the top bar inset
+-- Mouse scale: with Windows display scaling (125%) GetMouse() reports coordinates 1.25x larger than the
+-- coordinates the GUI uses (AbsolutePosition), so steering the cursor until GetMouse == AbsolutePosition leaves
+-- the real cursor at position / 1.25: left of and above the button, further off the farther it is from the
+-- window corner. MouseCal measures that ratio once (MouseCal.run, defined below) and every click target is
+-- converted from GUI space to mouse space with it.
+local MouseCal = { s = 1, done = false, running = false, info = "not calibrated" }
+function MouseCal.scale()
+    if ui:GetValue("autoScale") == false then return tonumber(ui:GetValue("clickScale")) or 1 end
+    return MouseCal.s
+end
+
+-- screen centre of a GuiObject in MOUSE space; AbsolutePosition excludes the top bar inset
 local function guiCenter(obj)
     local ok, x, y = pcall(function()
         local pos, size = obj.AbsolutePosition, obj.AbsoluteSize
         return pos.X + size.X / 2, pos.Y + size.Y / 2
     end)
     if not ok or not x then return nil end
-    local off = ui:GetValue("guiInsetY") or 0
-    if ui:GetValue("autoInset") ~= false then off = guiInsetAuto() + (ui:GetValue("clickFineY") or 0) end
-    return math.floor(x), math.floor(y + off)
+    local s = MouseCal.scale()
+    local inset, fine = ui:GetValue("guiInsetY") or 0, 0
+    if ui:GetValue("autoInset") ~= false then inset, fine = guiInsetAuto(), (ui:GetValue("clickFineY") or 0) end
+    return math.floor(x * s + 0.5), math.floor((y + inset) * s + fine + 0.5)
 end
 
 -- mousemoveabs ignores where the Roblox window sits (it lands on the primary monitor), but
@@ -1078,6 +1090,53 @@ function MouseIO.move(tx, ty)
         mx, my = nx, ny
     end
     return math.abs(tx - mx) <= 3 and math.abs(ty - my) <= 3
+end
+
+-- Measure the mouse-space / GUI-space ratio: slam the cursor into both screen corners (relative moves clamp at
+-- the screen edge, no clicks), take the width GetMouse reports between them and compare it with the GUI width
+-- (ViewportSize.X). The result is snapped to a standard Windows scale (1, 1.25, 1.5 ...) when it is within 2.5%;
+-- anything implausible is rejected and the scale stays 1. This assumes the Roblox window fills the screen (maximized /
+-- fullscreen) on a single monitor; with a smaller window or several monitors turn "Auto mouse scale" off and set
+-- "Click scale (manual mode)" to the Windows scaling (125% -> 1.25).
+local KNOWN_SCALES = { 1, 1.1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3 }
+function MouseCal.run(force)
+    if MouseCal.running or (MouseCal.done and not force) then return MouseCal.s end
+    MouseCal.running = true
+    local ok, err = pcall(function()
+        if typeof(mousemoverel) ~= "function" then MouseCal.info = "no mousemoverel"; return end
+        local vp = workspace.CurrentCamera.ViewportSize
+        local function slam(sign)
+            for _ = 1, 10 do pcall(mousemoverel, sign * 2500, sign * 2500); task.wait(0.03) end
+            task.wait(0.25)
+            return MouseIO.read()
+        end
+        local brx, bry = slam(1)
+        local tlx, tly = slam(-1)
+        if not (brx and tlx) then MouseCal.info = "GetMouse unavailable"; return end
+        local width = brx - tlx
+        local raw = width / vp.X
+        local best, bestErr = nil, math.huge
+        for _, k in ipairs(KNOWN_SCALES) do
+            local e = math.abs(raw / k - 1)
+            if e < bestErr then best, bestErr = k, e end
+        end
+        local line = string.format("slam TL=%.0f,%.0f BR=%.0f,%.0f width=%.0f viewport=%.0fx%.0f raw=%.3f gain=%.2f,%.2f",
+            tlx, tly, brx, bry, width, vp.X, vp.Y, raw, MouseIO.gainX, MouseIO.gainY)
+        if width > 100 and bestErr <= 0.025 then
+            MouseCal.s = best
+            MouseCal.info = string.format("scale %.2f (%s)", best, line)
+        else
+            MouseCal.s = 1
+            MouseCal.info = "REJECTED, scale stays 1 (" .. line .. ")"
+        end
+        dbg("mouse calibration: " .. MouseCal.info)
+        -- leave the cursor in the middle of the screen instead of in a corner
+        MouseIO.move(math.floor((tlx + brx) / 2), math.floor((tly + bry) / 2))
+    end)
+    MouseCal.done = true
+    MouseCal.running = false
+    if not ok then MouseCal.info = "error: " .. tostring(err); dbg("mouse calibration " .. MouseCal.info) end
+    return MouseCal.s
 end
 
 local function guiMoveTo(obj)
@@ -1177,6 +1236,7 @@ local function guiClick(obj)
         return false
     end
     return withOverlaysHidden(function()
+    if ui:GetValue("autoScale") ~= false then MouseCal.run() end -- first click of the session measures the scale
     local x, y = guiCenter(obj)
     if not x then return false end
     -- Roblox only registers a button press after it has seen the cursor arrive (hover) and then a real down/up
@@ -2924,6 +2984,16 @@ end })
 sessIsland:AddToggle({ Title = "Auto focus Roblox window", Flag = "autoFocus", Default = true,
     Description = "While farming, clicks an empty spot in the Roblox window when it lost focus" })
 sessIsland:AddButton({ Title = "Server Hop (emptiest server)", Callback = serverHop })
+sessIsland:AddToggle({ Title = "Auto mouse scale", Flag = "autoScale", Default = true,
+    Description = "Measures the mouse/GUI ratio (Windows display scaling, e.g. 125%) on the first click" })
+sessIsland:AddSlider({ Title = "Click scale (manual mode)", Flag = "clickScale",
+    Min = 0.5, Max = 3, Step = 0.05, Default = 1, Description = "Only used when Auto mouse scale is off. 125% -> 1.25" })
+sessIsland:AddButton({ Title = "Calibrate mouse now", ButtonText = "Calibrate",
+    Description = "Moves the cursor to both screen corners (no clicks) and measures the scale",
+    Callback = function()
+        MouseCal.run(true)
+        ui:Notify({ Title = "Mouse calibration", Content = MouseCal.info:sub(1, 120), Duration = 8 })
+    end })
 sessIsland:AddToggle({ Title = "Auto click offset", Flag = "autoInset", Default = true,
     Description = "Adds the Roblox top bar height to every click (read from the game, 36 px if unknown)" })
 sessIsland:AddSlider({ Title = "Click fine adjust (auto mode)", Flag = "clickFineY",
@@ -2955,10 +3025,10 @@ end)
 -- Config (JDUI built-in + custom state)
 -- ============================================================
 ui:SetConfig("SPTS_Hub")
-for _, f in ipairs({ "autoProg", "autoQuest", "rotation", "antiAfk", "autoPlay", "fleeLowHp", "fleePlayers", "fleePlayersKill", "fleeRange", "autoSkills", "mainTrain", "sideTrain", "guiInsetY", "autoInset", "clickFineY", "autoFocus", "userGuard", "safeBT", "autoSpend", "noclip" }) do
+for _, f in ipairs({ "autoProg", "autoQuest", "rotation", "antiAfk", "autoPlay", "fleeLowHp", "fleePlayers", "fleePlayersKill", "fleeRange", "autoSkills", "mainTrain", "sideTrain", "guiInsetY", "autoInset", "clickFineY", "autoScale", "clickScale", "autoFocus", "userGuard", "safeBT", "autoSpend", "noclip" }) do
     dbg("flag " .. f .. " = " .. tostring(ui:GetValue(f)))
 end
-dbg("click offset: auto=" .. tostring(ui:GetValue("autoInset") ~= false) .. " engine inset=" .. tostring(guiInsetAuto())
+dbg("click offset: autoScale=" .. tostring(ui:GetValue("autoScale") ~= false) .. " auto=" .. tostring(ui:GetValue("autoInset") ~= false) .. " engine inset=" .. tostring(guiInsetAuto())
     .. " fine=" .. tostring(ui:GetValue("clickFineY")) .. " manual=" .. tostring(ui:GetValue("guiInsetY")))
 
 -- ============================================================

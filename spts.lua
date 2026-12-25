@@ -1513,14 +1513,20 @@ local function smartEquip(e)
     state.equipMissFor = e.name
     -- the open hub window can swallow the key presses (like it swallows clicks): hide it while pressing
     withOverlaysHidden(function()
+        -- another tool in hand (e.g. Fist Training from before Smart Farm was switched on) blocked the swap and had to
+        -- be unequipped by hand: unequip it first, with its own hotkey (toggle), then Humanoid:UnequipTools as backup
         local held = equippedToolName()
-        if held and state.equipMiss >= 2 then
+        if held and held ~= e.name then
             for _, t in pairs(EQUIP_TOOLS) do
                 if t.name == held then
                     pcall(_keypress, t.vk); task.wait(0.08); pcall(_keyrelease, t.vk)
                     task.wait(0.35)
                     break
                 end
+            end
+            if equippedToolName() == held then
+                local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                if hum then pcall(function() hum:UnequipTools() end); task.wait(0.3) end
             end
         end
         pcall(_keypress, e.vk); task.wait(0.1); pcall(_keyrelease, e.vk)
@@ -2522,7 +2528,7 @@ overlayHide = function()
     return st
 end
 overlayShow = function(st)
-    if st.menu and ui.Alive then pcall(function() ui:SetOpen(true) end) end
+    -- the hub menu is NOT reopened by itself any more (it popped up in the middle of farming); open it with its key
     if st.box and statsBox and ui.Alive then pcall(function() statsBox:SetVisible(true) end) end
 end
 

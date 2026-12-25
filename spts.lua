@@ -2091,16 +2091,24 @@ trainIsland:AddToggle({ Title = "Auto Select Area", Flag = "autoArea", Default =
     Description = "Always farms the best area your current stat allows (all stats)" })
 trainIsland:AddToggle({ Title = "Auto-Progression", Flag = "autoProg", Default = true,
     Description = "Advances to next spot when stat reaches threshold" })
-trainIsland:AddToggle({ Title = "Auto-Quest", Flag = "autoQuest", Default = true,
+local autoQuestCtl = trainIsland:AddToggle({ Title = "Auto-Quest", Flag = "autoQuest", Default = true,
     Description = "Follows main quest line: stats first, NPC kills last. Fully autonomous." })
 
 local spotDropdown
+local uiBootAt = os.clock()
 local statDropdown = trainIsland:AddDropdown({
     Title = "Stat to Train", Flag = "mainTrain",
     Options = STAT_NAMES,
     Default = STAT_NAMES[KEY_TO_IDX[state.mainTrain]],
     Callback = function(val)
-        state.mainTrain = NAME_TO_KEY[val] or "BT"
+        local picked = NAME_TO_KEY[val] or "BT"
+        -- Auto-Quest / rotation also move this dropdown, but they set state.mainTrain first. A different value here means
+        -- YOU picked it: Auto-Quest would flip it straight back to the first pending quest (e.g. Psychic Power), so it goes off.
+        if picked ~= state.mainTrain and os.clock() - uiBootAt > 5 and ui:GetValue("autoQuest") then
+            pcall(function() autoQuestCtl:SetValue(false) end)
+            ui:Notify({ Title = "Auto-Quest OFF", Content = "You picked a stat by hand, so Auto-Quest no longer overrides it" })
+        end
+        state.mainTrain = picked
         state.spotIndex = 1
         -- a new stat needs a new tool: forget the old equip/tier state so the held tool is swapped right away
         state.equipMiss, state.equipTries, state.equipDbg = 0, 0, nil

@@ -2072,6 +2072,7 @@ trainIsland:AddToggle({
             state.tierTries = {}
             state.tierWarned = {}
             state.equipDbg = nil
+            task.delay(0.6, function() pcall(function() if ui.Alive then ui:SetOpen(false) end end) end)
         end
         if v then
             local spots = SPOTS[state.mainTrain]
@@ -2101,6 +2102,12 @@ local statDropdown = trainIsland:AddDropdown({
     Callback = function(val)
         state.mainTrain = NAME_TO_KEY[val] or "BT"
         state.spotIndex = 1
+        -- a new stat needs a new tool: forget the old equip/tier state so the held tool is swapped right away
+        state.equipMiss, state.equipTries, state.equipDbg = 0, 0, nil
+        state.tierSel, state.tierRef, state.tierTries, state.tierWarned = {}, {}, {}, {}
+        if isOn("smartFarm") then -- close the hub so it does not cover the game while the script swaps tools / clicks
+            task.delay(0.6, function() pcall(function() if ui.Alive then ui:SetOpen(false) end end) end)
+        end
         if spotDropdown then
             spotDropdown:SetOptions(spotNames(state.mainTrain))
             local names = spotNames(state.mainTrain)

@@ -19,7 +19,7 @@ do
     if not okLoad then warn("[SPTS Hub] JDUI load error: " .. tostring(errLoad)) end
 end
 local ui = _G.JDUI
-_G.SPTS_HUB_STOP = function() dbg("STOP requested (hub closed or script re-executed)\n" .. tostring(debug and debug.traceback and debug.traceback() or "")); pcall(function() ui:Destroy() end) end -- closing the UI == full unload
+_G.SPTS_HUB_STOP = function() pcall(function() dbg("STOP requested (hub closed or script re-executed)") end); pcall(function() ui:Destroy() end) end -- closing the UI == full unload
 
 -- Every event connection goes through bind() so the unload can disconnect it
 local conns = {}
@@ -2967,7 +2967,7 @@ end })
 -- ---- Session: rejoin / server hop / config ----
 -- Best effort: depends on TeleportService / queue_on_teleport being usable in Matcha.
 local SCRIPT_PATH = "SPTS_Hub_V2.lua" -- local fallback: readfile is relative to C:\\matcha\\workspace
-local SCRIPT_URL = "https://raw.githubusercontent.com/Xeltic69/SPTS/refs/heads/main/SPTS"
+local SCRIPT_URL = "https://raw.githubusercontent.com/tblue8522-oss/SPTS-Hub/main/spts.lua"
 
 local function queueReload()
     if typeof(queue_on_teleport) == "function" then
@@ -3043,7 +3043,24 @@ sessIsland:AddButton({ Title = "Calibrate from cursor", ButtonText = "Start",
         end
         local msg
         withOverlaysHidden(function() -- the hub window hides so the button is visible
-            task.wait(6.5)
+            -- the "+" exists only during this countdown: RED + follows what GetMouse reads, so you see what is measured
+            local l1, l2, tx = Drawing.new("Line"), Drawing.new("Line"), Drawing.new("Text")
+            l1.Thickness, l2.Thickness = 2, 2
+            tx.Size, tx.Outline, tx.Center = 18, true, true
+            for _, d in ipairs({ l1, l2, tx }) do d.Color = Color3.fromRGB(255, 60, 60); d.Visible = true end
+            local t0 = os.clock()
+            while os.clock() - t0 < 6.5 do
+                local cx, cy = MouseIO.read()
+                if cx then
+                    l1.From, l1.To = Vector2.new(cx - 14, cy), Vector2.new(cx + 14, cy)
+                    l2.From, l2.To = Vector2.new(cx, cy - 14), Vector2.new(cx, cy + 14)
+                end
+                local vs = workspace.CurrentCamera.ViewportSize
+                tx.Position = Vector2.new(vs.X / 2, 70)
+                tx.Text = string.format("Cursor on the CENTER of the first tier button: %.1f s", 6.5 - (os.clock() - t0))
+                task.wait(0.03)
+            end
+            for _, d in ipairs({ l1, l2, tx }) do pcall(function() d:Remove() end) end
             local mx, my = MouseIO.read()
             local okP, ax, ay = pcall(function()
                 local p, sz = target.AbsolutePosition, target.AbsoluteSize

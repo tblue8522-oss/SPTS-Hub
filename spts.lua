@@ -19,30 +19,21 @@ do
     if not okLoad then warn("[SPTS Hub] JDUI load error: " .. tostring(errLoad)) end
 end
 local ui = _G.JDUI
-_G.SPTS_HUB_STOP = function() pcall(function() dbg("STOP requested (hub closed or script re-executed)") end); pcall(function() ui:Destroy() end) end -- closing the UI == full unload
+_G.SPTS_HUB_STOP = function() pcall(function() ui:Destroy() end) end -- closing the UI == full unload
 
 -- Every event connection goes through bind() so the unload can disconnect it
 local conns = {}
 local function bind(sig, fn)
-    local safe = function(...) local ok, e = pcall(fn, ...); if not ok and _G.SPTS_ONERR then _G.SPTS_ONERR("event", e) end end
-    local ok, c = pcall(function() return sig:Connect(safe) end)
+    local ok, c = pcall(function() return sig:Connect(fn) end)
     if ok and c then conns[#conns + 1] = c end
     return c
 end
 -- Debug log (readable from C:\matcha\workspace\spts_hub_log.txt) - Notify alone is easy to miss
 local LOG_FILE = "spts_hub_log.txt"
 pcall(function() if writefile then writefile(LOG_FILE, "") end end)
-local logBytes = 0
 local function dbg(msg)
     pcall(function()
-        if not appendfile then return end
-        local line = string.format("[%.1f] %s\n", os.clock(), tostring(msg))
-        logBytes = logBytes + #line
-        if logBytes > 200000 then -- keep the file small: a huge log makes every append slower over a long session
-            logBytes = #line
-            writefile(LOG_FILE, "[log trimmed]\n")
-        end
-        appendfile(LOG_FILE, line)
+        if appendfile then appendfile(LOG_FILE, string.format("[%.1f] %s\n", os.clock(), tostring(msg))) end
     end)
 end
 dbg("script loaded")
@@ -663,27 +654,6 @@ local function loopErr(name, err)
     end
 end
 
--- Every background loop runs through spawnSafe: an uncaught error used to kill that loop for the rest of the
--- session (farming, watchdog or the banner just stopped after a while). Now it is logged once and the loop restarts.
-local spawnSafe
-do
-    local raw = task.spawn
-    spawnSafe = function(name, fn)
-        return raw(function()
-            local fails = 0
-            while ui.Alive do
-                local t0 = os.clock()
-                local ok, err = pcall(fn)
-                if ok then return end
-                loopErr(name, err)
-                fails = os.clock() - t0 > 30 and 1 or fails + 1 -- ran fine for a while: not a crash loop
-                task.wait(math.min(fails, 10))
-            end
-        end)
-    end
-    _G.SPTS_ONERR = function(name, err) loopErr(name, err) end
-end
-
 do
     -- stuck detection: no progress toward the same target for 3s -> hop up, then jump to target, then give up
     local stuck = { target = nil, lastD = 0, lastT = 0, strikes = 0 }
@@ -762,20 +732,13 @@ do
     -- Tween-like glide: tiny time-based steps driven by every frame source we have. moveStep uses the
     -- real elapsed time, so extra callers only make the steps smaller and the motion smoother.
     local RS = game:GetService("RunService")
-    local lastMS = 0
-    local function moveStepOnce() -- up to 4 frame sources call this; one step per ~12 ms is enough (moveStep uses real dt)
-        local n = os.clock()
-        if n - lastMS < 0.012 then return end
-        lastMS = n
-        moveStep()
-    end
     for _, evName in ipairs({ "Heartbeat", "RenderStepped", "Stepped" }) do
-        bind(RS[evName], moveStepOnce)
+        bind(RS[evName], function() moveStep() end)
     end
-    spawnSafe("move-pump", function() while ui.Alive do task.wait(); moveStepOnce() end end)
+    task.spawn(function() while ui.Alive do task.wait(); moveStep() end end)
 end
 
-spawnSafe("loop@771", function()
+task.spawn(function()
     local wasNoclip = false
     while ui.Alive do
         task.wait(0.1)
@@ -838,7 +801,7 @@ local state = {
 -- ---- Active-tier check: the UI does not show which tier is on, but the gain rate of the trained stat does.
 -- After a pick the rate must clearly rise (new tier works); later it must not fall (tier got lost).
 local rateSamples = {}
-spawnSafe("loop@834", function()
+task.spawn(function()
     while ui.Alive do
         task.wait(0.5)
         pcall(function()
@@ -892,7 +855,7 @@ local function checkTier(kind)
 end
 
 -- Respawn detection
-spawnSafe("loop@888", function()
+task.spawn(function()
     local lastChar, lastHP = nil, nil
     while ui.Alive do
         task.wait(0.2)
@@ -1051,17 +1014,10 @@ end
 -- window corner. MouseCal measures that ratio once (MouseCal.run, defined below) and every click target is
 -- converted from GUI space to mouse space with it.
 local MouseCal = { s = 1, done = false, running = false, info = "not calibrated" }
-local SCALE_FILE = "spts_mouse_scale.txt"
-function MouseCal.scale() return MouseCal.s end
-function MouseCal.save(v)
-    pcall(function() if writefile then writefile(SCALE_FILE, tostring(v)) end end)
+function MouseCal.scale()
+    if ui:GetValue("autoScale") == false then return tonumber(ui:GetValue("clickScale")) or 1 end
+    return MouseCal.s
 end
-pcall(function() -- a scale set with "Calibrate from cursor" survives restarts and replaces the automatic guess
-    if isfile and readfile and isfile(SCALE_FILE) then
-        local v = tonumber((readfile(SCALE_FILE):match("[%d%.]+")))
-        if v and v >= 0.5 and v <= 3.5 then MouseCal.s, MouseCal.done, MouseCal.info = v, true, "saved from cursor: " .. v end
-    end
-end)
 
 -- screen centre of a GuiObject in MOUSE space; AbsolutePosition excludes the top bar inset
 local function guiCenter(obj)
@@ -1073,13 +1029,8 @@ local function guiCenter(obj)
     -- Measured on a real screen (125% display scaling): GetMouse == 1.25 * AbsolutePosition on both axes and NO top
     -- bar inset is involved (the guessed +36 px made clicks land below the button), so the inset defaults to 0.
     local s = MouseCal.scale()
-    local tx, ty = math.floor(x * s + 0.5), math.floor(y * s + 0.5)
-    local okV, vp = pcall(function() return workspace.CurrentCamera.ViewportSize end)
-    if okV and vp and (tx < 0 or ty < 0 or tx > vp.X or ty > vp.Y) then
-        dbg(string.format("target %d,%d is outside the screen %dx%d (scale %.2f): ignored", tx, ty, vp.X, vp.Y, s))
-        return nil
-    end
-    return tx, ty
+    local inset = ui:GetValue("clickOffsetY") or 0
+    return math.floor(x * s + 0.5), math.floor((y + inset) * s + 0.5)
 end
 
 -- mousemoveabs ignores where the Roblox window sits (it lands on the primary monitor), but
@@ -1284,9 +1235,8 @@ local function guiClick(obj)
     if MouseIO.cool[coolKey] and os.clock() < MouseIO.cool[coolKey] then
         return false
     end
-    if MouseIO.pauseUntil and os.clock() < MouseIO.pauseUntil then return false end
     return withOverlaysHidden(function()
-    MouseCal.run() -- first click of the session measures the scale
+    if ui:GetValue("autoScale") ~= false then MouseCal.run() end -- first click of the session measures the scale
     local x, y = guiCenter(obj)
     if not x then return false end
     -- Roblox only registers a button press after it has seen the cursor arrive (hover) and then a real down/up
@@ -1299,12 +1249,6 @@ local function guiClick(obj)
     local onTarget = cx ~= nil and math.abs(cx - x) <= 4 and math.abs(cy - y) <= 4
     if not onTarget then
         MouseIO.cool[coolKey] = os.clock() + 3
-        MouseIO.fails = (MouseIO.fails or 0) + 1
-        if MouseIO.fails >= 3 then -- the target keeps being wrong (bad scale?): stop moving the cursor instead of flailing
-            MouseIO.fails = 0
-            MouseIO.pauseUntil = os.clock() + 60
-            ui:Notify({ Title = "Mouse paused 60 s", Content = "3 failed attempts, scale " .. tostring(MouseCal.s) .. ". Redo Calibrate from cursor", Duration = 10 })
-        end
         local msg = string.format("SAFE BLOCK: cursor not on %s (target=%d,%d cursor=%s,%s gain=%.2f,%.2f)",
             coolKey, x, y, tostring(cx and math.floor(cx)), tostring(cy and math.floor(cy)), MouseIO.gainX, MouseIO.gainY)
         dbg(msg)
@@ -1319,7 +1263,6 @@ local function guiClick(obj)
         pcall(mouse1click)
     end
     task.wait(0.1)
-    MouseIO.fails = 0
     dbg("guiClick " .. tostring(obj.Name) .. " at " .. x .. "," .. y .. " cursor=" .. tostring(select(1, MouseIO.read())) .. "," .. tostring(select(2, MouseIO.read())) .. " arrived=" .. tostring(arrived))
     clickResult(arrived and true or false, (arrived and "clicked " or "clicked (cursor not exact) ") .. tostring(obj.Name))
     return true
@@ -1336,7 +1279,7 @@ local function activate(obj)
 end
 
 -- Auto Play: click the IntroGui Play button whenever the intro/respawn screen is actually up
-spawnSafe("loop@1318", function()
+task.spawn(function()
     while ui.Alive do
         task.wait(1.5)
         if ui:GetValue("autoPlay") ~= false and (isOn("smartFarm") or isOn("autoKill")) then
@@ -1477,7 +1420,7 @@ function Util.sathTrip()
 end
 
 -- Auto-claim quest completions
-spawnSafe("loop@1459", function()
+task.spawn(function()
     while ui.Alive do
         task.wait(2)
         if ui:GetValue("autoQuest") then
@@ -1527,20 +1470,14 @@ local function smartEquip(e)
     state.equipMissFor = e.name
     -- the open hub window can swallow the key presses (like it swallows clicks): hide it while pressing
     withOverlaysHidden(function()
-        -- another tool in hand (e.g. Fist Training from before Smart Farm was switched on) blocked the swap and had to
-        -- be unequipped by hand: unequip it first, with its own hotkey (toggle), then Humanoid:UnequipTools as backup
         local held = equippedToolName()
-        if held and held ~= e.name then
+        if held and state.equipMiss >= 2 then
             for _, t in pairs(EQUIP_TOOLS) do
                 if t.name == held then
                     pcall(_keypress, t.vk); task.wait(0.08); pcall(_keyrelease, t.vk)
                     task.wait(0.35)
                     break
                 end
-            end
-            if equippedToolName() == held then
-                local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-                if hum then pcall(function() hum:UnequipTools() end); task.wait(0.3) end
             end
         end
         pcall(_keypress, e.vk); task.wait(0.1); pcall(_keyrelease, e.vk)
@@ -1748,7 +1685,7 @@ local function dumbbellExpected()
         and hasTool(EQUIP_TOOLS.db.name) and tableTier("db") > 0
 end
 
-spawnSafe("loop@1724", function()
+task.spawn(function()
     while ui.Alive do
         task.wait(0.3)
         if os.clock() - (state.gateLog or 0) > 5 then
@@ -1808,7 +1745,7 @@ end)
 -- ============================================================
 -- Farm / freeze loop + position lock
 -- ============================================================
-spawnSafe("loop@1784", function()
+task.spawn(function()
     local wasFarm = false
     while ui.Alive do
         task.wait(0.1)
@@ -1849,7 +1786,7 @@ end)
 -- ============================================================
 -- Safety: flee to the safe spot on low HP / nearby player, then pause farming
 -- ============================================================
-spawnSafe("loop@1825", function()
+task.spawn(function()
     while ui.Alive do
         task.wait(0.2)
         local okS, errS = pcall(function()
@@ -1910,7 +1847,7 @@ local function spamAttack()
     end
 end
 
-spawnSafe("loop@1886", function()
+task.spawn(function()
     local prevEnemyCount = 0
     while ui.Alive do
         if isOn("autoKill") and os.clock() >= state.pauseUntil then
@@ -1975,7 +1912,7 @@ spawnSafe("loop@1886", function()
     end
 end)
 
-spawnSafe("loop@1951", function()
+task.spawn(function()
     local wasOn = false
     while ui.Alive do
         task.wait(0.1)
@@ -2008,7 +1945,7 @@ do
     dbg("antiAfk VirtualUser/Idled hook: " .. (okVU and "ok" or ("unavailable: " .. tostring(errVU))))
 end
 
-spawnSafe("loop@1984", function()
+task.spawn(function()
     while ui.Alive do
         for _ = 1, 12 do
             if not ui.Alive then return end
@@ -2086,7 +2023,6 @@ trainIsland:AddToggle({
             state.tierTries = {}
             state.tierWarned = {}
             state.equipDbg = nil
-            task.delay(0.6, function() pcall(function() if ui.Alive then ui:SetOpen(false) end end) end)
         end
         if v then
             local spots = SPOTS[state.mainTrain]
@@ -2105,31 +2041,17 @@ trainIsland:AddToggle({ Title = "Auto Select Area", Flag = "autoArea", Default =
     Description = "Always farms the best area your current stat allows (all stats)" })
 trainIsland:AddToggle({ Title = "Auto-Progression", Flag = "autoProg", Default = true,
     Description = "Advances to next spot when stat reaches threshold" })
-local autoQuestCtl = trainIsland:AddToggle({ Title = "Auto-Quest", Flag = "autoQuest", Default = true,
+trainIsland:AddToggle({ Title = "Auto-Quest", Flag = "autoQuest", Default = true,
     Description = "Follows main quest line: stats first, NPC kills last. Fully autonomous." })
 
 local spotDropdown
-local uiBootAt = os.clock()
 local statDropdown = trainIsland:AddDropdown({
     Title = "Stat to Train", Flag = "mainTrain",
     Options = STAT_NAMES,
     Default = STAT_NAMES[KEY_TO_IDX[state.mainTrain]],
     Callback = function(val)
-        local picked = NAME_TO_KEY[val] or "BT"
-        -- Auto-Quest / rotation also move this dropdown, but they set state.mainTrain first. A different value here means
-        -- YOU picked it: Auto-Quest would flip it straight back to the first pending quest (e.g. Psychic Power), so it goes off.
-        if picked ~= state.mainTrain and os.clock() - uiBootAt > 5 and ui:GetValue("autoQuest") then
-            pcall(function() autoQuestCtl:SetValue(false) end)
-            ui:Notify({ Title = "Auto-Quest OFF", Content = "You picked a stat by hand, so Auto-Quest no longer overrides it" })
-        end
-        state.mainTrain = picked
+        state.mainTrain = NAME_TO_KEY[val] or "BT"
         state.spotIndex = 1
-        -- a new stat needs a new tool: forget the old equip/tier state so the held tool is swapped right away
-        state.equipMiss, state.equipTries, state.equipDbg = 0, 0, nil
-        state.tierSel, state.tierRef, state.tierTries, state.tierWarned = {}, {}, {}, {}
-        if isOn("smartFarm") then -- close the hub so it does not cover the game while the script swaps tools / clicks
-            task.delay(0.6, function() pcall(function() if ui.Alive then ui:SetOpen(false) end end) end)
-        end
         if spotDropdown then
             spotDropdown:SetOptions(spotNames(state.mainTrain))
             local names = spotNames(state.mainTrain)
@@ -2489,7 +2411,7 @@ end)
 -- ============================================================
 -- Speed Boost + Infinite Jump
 -- ============================================================
-spawnSafe("loop@2450", function()
+task.spawn(function()
     while ui.Alive do
         task.wait(0.1)
         if ui:GetValue("speedBoost") then
@@ -2557,14 +2479,14 @@ overlayHide = function()
     return st
 end
 overlayShow = function(st)
-    -- the hub menu is NOT reopened by itself any more (it popped up in the middle of farming); open it with its key
+    if st.menu and ui.Alive then pcall(function() ui:SetOpen(true) end) end
     if st.box and statsBox and ui.Alive then pcall(function() statsBox:SetVisible(true) end) end
 end
 
 -- ============================================================
 -- Periodic Update Loop
 -- ============================================================
-spawnSafe("loop@2525", function()
+task.spawn(function()
     local lastRate = 0
     while ui.Alive do
         task.wait(0.3)
@@ -3002,7 +2924,7 @@ end })
 -- ---- Session: rejoin / server hop / config ----
 -- Best effort: depends on TeleportService / queue_on_teleport being usable in Matcha.
 local SCRIPT_PATH = "SPTS_Hub_V2.lua" -- local fallback: readfile is relative to C:\\matcha\\workspace
-local SCRIPT_URL = "https://raw.githubusercontent.com/tblue8522-oss/SPTS-Hub/main/spts.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/Xeltic69/SPTS/refs/heads/main/SPTS"
 
 local function queueReload()
     if typeof(queue_on_teleport) == "function" then
@@ -3062,6 +2984,16 @@ end })
 sessIsland:AddToggle({ Title = "Auto focus Roblox window", Flag = "autoFocus", Default = true,
     Description = "While farming, clicks an empty spot in the Roblox window when it lost focus" })
 sessIsland:AddButton({ Title = "Server Hop (emptiest server)", Callback = serverHop })
+local autoScaleCtl = sessIsland:AddToggle({ Title = "Auto mouse scale", Flag = "autoScale", Default = true,
+    Description = "Reads the GUI size to get the display scaling (125% -> 1.25). Off = use the manual scale below" })
+local clickScaleCtl = sessIsland:AddSlider({ Title = "Click scale (manual mode)", Flag = "clickScale",
+    Min = 0.5, Max = 3, Step = 0.05, Default = 1, Description = "Only used when Auto mouse scale is off. 125% -> 1.25" })
+sessIsland:AddButton({ Title = "Detect scale now", ButtonText = "Detect",
+    Description = "Re-reads the scale from the GUI size (no cursor movement)",
+    Callback = function()
+        MouseCal.run(true)
+        ui:Notify({ Title = "Mouse scale", Content = MouseCal.info:sub(1, 120), Duration = 8 })
+    end })
 sessIsland:AddButton({ Title = "Calibrate from cursor", ButtonText = "Start",
     Description = "Open a tier menu, press Start, then put the cursor on the CENTER of the first tier button within 6 s",
     Callback = function()
@@ -3078,38 +3010,8 @@ sessIsland:AddButton({ Title = "Calibrate from cursor", ButtonText = "Start",
         end
         local msg
         withOverlaysHidden(function() -- the hub window hides so the button is visible
-            -- the "+" exists only during this countdown: RED + follows what GetMouse reads, so you see what is measured
-            local l1, l2, tx = Drawing.new("Line"), Drawing.new("Line"), Drawing.new("Text")
-            l1.Thickness, l2.Thickness = 2, 2
-            tx.Size, tx.Outline, tx.Center = 18, true, true
-            for _, d in ipairs({ l1, l2, tx }) do d.Color = Color3.fromRGB(255, 60, 60); d.Visible = true end
-            local t0 = os.clock()
-            while os.clock() - t0 < 6.5 do
-                local cx, cy = MouseIO.read()
-                if cx then
-                    l1.From, l1.To = Vector2.new(cx - 14, cy), Vector2.new(cx + 14, cy)
-                    l2.From, l2.To = Vector2.new(cx, cy - 14), Vector2.new(cx, cy + 14)
-                end
-                local vs = workspace.CurrentCamera.ViewportSize
-                tx.Position = Vector2.new(vs.X / 2, 70)
-                tx.Text = string.format("Cursor on the CENTER of the first tier button: %.1f s", 6.5 - (os.clock() - t0))
-                task.wait(0.03)
-            end
-            for _, d in ipairs({ l1, l2, tx }) do pcall(function() d:Remove() end) end
-            -- the cursor must stay still: 8 reads over 0.4 s, all within 3 px of each other
-            local mx, my, minx, maxx, miny, maxy = nil, nil, 1e9, -1e9, 1e9, -1e9
-            local sumx, sumy, cnt = 0, 0, 0
-            for _ = 1, 8 do
-                local rx, ry = MouseIO.read()
-                if rx then
-                    minx, maxx, miny, maxy = math.min(minx, rx), math.max(maxx, rx), math.min(miny, ry), math.max(maxy, ry)
-                    sumx, sumy, cnt = sumx + rx, sumy + ry, cnt + 1
-                end
-                task.wait(0.05)
-            end
-            if cnt < 6 then msg = "could not read the cursor"; return end
-            if maxx - minx > 3 or maxy - miny > 3 then msg = "the cursor was moving: keep it still on the button and retry"; return end
-            mx, my = sumx / cnt, sumy / cnt
+            task.wait(6.5)
+            local mx, my = MouseIO.read()
             local okP, ax, ay = pcall(function()
                 local p, sz = target.AbsolutePosition, target.AbsoluteSize
                 return p.X + sz.X / 2, p.Y + sz.Y / 2
@@ -3123,26 +3025,27 @@ sessIsland:AddButton({ Title = "Calibrate from cursor", ButtonText = "Start",
                 return
             end
             local snapped, good = MouseCal.snap(avg)
-            if not good then -- a wrong scale sends the cursor to random places: refuse and keep the previous one
-                msg = string.format("measured %.3f is not a Windows scale (1.00/1.25/1.50...). NOT saved, cursor was at %d,%d, button at %d,%d. Retry with the cursor exactly on the center",
-                    avg, mx, my, ax, ay)
-                return
-            end
-            local s = snapped
+            local s = good and snapped or (math.floor(avg * 20 + 0.5) / 20)
             MouseCal.s, MouseCal.done = s, true
             MouseCal.info = string.format("from cursor: scale %.2f (x=%.3f y=%.3f)", s, sx, sy)
-            MouseCal.save(s)
+            pcall(function() autoScaleCtl:SetValue(false) end) -- keep it manual so it survives the next session
+            pcall(function() clickScaleCtl:SetValue(s) end)
             msg = MouseCal.info
         end)
         dbg("calibrate from cursor: " .. tostring(msg))
         ui:Notify({ Title = "Calibrate from cursor", Content = tostring(msg):sub(1, 120), Duration = 9 })
     end })
+sessIsland:AddToggle({ Title = "Mouse debug overlay", Flag = "mouseDebug", Default = false,
+    Description = "Red = where GetMouse says the cursor is, green = button, orange = click target. Take a photo of it" })
+sessIsland:AddSlider({ Title = "GUI click Y offset", Flag = "clickOffsetY",
+    Min = -60, Max = 80, Step = 1, Default = 0, Suffix = " px",
+    Description = "Normally 0. + moves clicks down, - up (in GUI px, scaled like the rest)" })
 sessIsland:AddButton({ Title = "Save Config Now", Callback = function()
     pcall(function() ui:SaveConfig() end)
     ui:Notify({ Title = "Config", Content = "Saved (needs writefile in Matcha)" })
 end })
 
-spawnSafe("loop@3068", function()
+task.spawn(function()
     while ui.Alive do
         task.wait(3)
         if ui:GetValue("autoRejoin") then
@@ -3161,10 +3064,10 @@ end)
 -- Config (JDUI built-in + custom state)
 -- ============================================================
 ui:SetConfig("SPTS_Hub")
-for _, f in ipairs({ "autoProg", "autoQuest", "rotation", "antiAfk", "autoPlay", "fleeLowHp", "fleePlayers", "fleePlayersKill", "fleeRange", "autoSkills", "mainTrain", "sideTrain", "autoFocus", "userGuard", "safeBT", "autoSpend", "noclip" }) do
+for _, f in ipairs({ "autoProg", "autoQuest", "rotation", "antiAfk", "autoPlay", "fleeLowHp", "fleePlayers", "fleePlayersKill", "fleeRange", "autoSkills", "mainTrain", "sideTrain", "clickOffsetY", "autoScale", "clickScale", "autoFocus", "userGuard", "safeBT", "autoSpend", "noclip" }) do
     dbg("flag " .. f .. " = " .. tostring(ui:GetValue(f)))
 end
-dbg("mouse scale at start: " .. tostring(MouseCal.s) .. " (" .. MouseCal.info .. ")")
+dbg("click offset: autoScale=" .. tostring(ui:GetValue("autoScale") ~= false) .. " scale=" .. tostring(ui:GetValue("clickScale")) .. " offsetY=" .. tostring(ui:GetValue("clickOffsetY")))
 
 -- ============================================================
 -- Unload: runs when the UI is closed ("Yes, unload") or a newer copy of the script starts
@@ -3325,7 +3228,7 @@ function Util.spendTokens()
     return bought
 end
 
-spawnSafe("loop@3251", function()
+task.spawn(function()
     local lastTok = nil
     while ui.Alive do
         task.wait(10)
@@ -3355,7 +3258,7 @@ spawnSafe("loop@3251", function()
 end)
 
 -- Stall watchdog: the trained stat has not grown for minutes although Smart Farm is on
-spawnSafe("loop@3281", function()
+task.spawn(function()
     local last = { key = nil, v = nil, t = os.clock() }
     local step, lastSave = 0, os.clock()
     while ui.Alive do
@@ -3408,7 +3311,7 @@ banner.main.Size = 22
 banner.sub.Size = 15
 banner.info.Size = 14
 banner.info.Color = Color3.fromRGB(200, 200, 255)
-spawnSafe("loop@3334", function()
+task.spawn(function()
     while ui.Alive do
         task.wait(0.25)
         -- side training only exists for Fist Strength (dumbbell): hide its dropdown for other stats
@@ -3459,7 +3362,7 @@ end)
 -- Auto focus: when Roblox lost focus while farming, click an empty spot at the top of the Roblox window.
 -- (Cursor is steered into the window by Mouse feedback, so this works on any monitor.)
 pcall(function() if setrobloxinput then setrobloxinput(true); dbg("setrobloxinput(true) called, rbxActive=" .. tostring(isrbxactive and isrbxactive())) end end)
-spawnSafe("loop@3385", function()
+task.spawn(function()
     local lostAt, lastTry = nil, 0
     while ui.Alive do
         task.wait(0.5)
@@ -3482,19 +3385,83 @@ spawnSafe("loop@3385", function()
     end
 end)
 
-spawnSafe("health", function() -- one line a minute: if the script dies, the last line shows when and the memory it used
-    local t0 = os.clock()
-    while ui.Alive do
-        task.wait(60)
-        dbg(string.format("alive %d min | lua mem %.1f MB | connections %d | farm=%s", math.floor((os.clock() - t0) / 60),
-            collectgarbage("count") / 1024, #conns, tostring(isOn("smartFarm"))))
-        if collectgarbage("count") > 300 * 1024 then collectgarbage() end
+-- Mouse debug overlay (Settings > Session > "Mouse debug overlay"): draws, in the same space as the status banner,
+-- where the script THINKS things are, so one photo of the screen shows which coordinate space is off:
+--   RED    cross = where GetMouse() says the cursor is   -> should sit exactly under the real cursor
+--   GREEN  cross = centre of the first tier button from AbsolutePosition alone -> should sit on the button
+--   YELLOW cross = same + top bar inset
+--   ORANGE cross = the click target the script steers the cursor to (mouse space, scaled)
+local dbgDraw = { lines = {}, texts = {} }
+local function dbgCross(i, x, y, color, label, labelDy)
+    local l1, l2, t = dbgDraw.lines[i * 2 - 1], dbgDraw.lines[i * 2], dbgDraw.texts[i]
+    if not l1 then
+        l1, l2, t = Drawing.new("Line"), Drawing.new("Line"), Drawing.new("Text")
+        l1.Thickness = 2; l2.Thickness = 2
+        t.Size = 13; t.Outline = true; t.Center = true
+        dbgDraw.lines[i * 2 - 1], dbgDraw.lines[i * 2], dbgDraw.texts[i] = l1, l2, t
     end
+    if not x then l1.Visible = false; l2.Visible = false; t.Visible = false; return end
+    l1.Color = color; l2.Color = color; t.Color = color
+    l1.From = Vector2.new(x - 16, y); l1.To = Vector2.new(x + 16, y)
+    l2.From = Vector2.new(x, y - 16); l2.To = Vector2.new(x, y + 16)
+    t.Position = Vector2.new(x, y + (labelDy or 18)); t.Text = label
+    l1.Visible = true; l2.Visible = true; t.Visible = true
+end
+local function dbgOverlayHide()
+    for i = 1, 4 do dbgCross(i, nil) end
+    if dbgDraw.info then dbgDraw.info.Visible = false end
+end
+task.spawn(function()
+    while ui.Alive do
+        task.wait(0.05)
+        if ui:GetValue("mouseDebug") ~= true then
+            if dbgDraw.shown then dbgDraw.shown = false; pcall(dbgOverlayHide) end
+        else
+            dbgDraw.shown = true
+            pcall(function()
+                local mx, my = MouseIO.read()
+                dbgCross(1, mx, my, Color3.fromRGB(255, 50, 50), string.format("GetMouse %d,%d", mx or 0, my or 0), -34)
+                local target
+                for _, kind in ipairs({ "chain", "db", "weight" }) do
+                    for _, b in ipairs(tierButtons(kind)) do
+                        if isShown(b) then target = b; break end
+                    end
+                    if target then break end
+                end
+                if target then
+                    local p, s = target.AbsolutePosition, target.AbsoluteSize
+                    local ax, ay = p.X + s.X / 2, p.Y + s.Y / 2
+                    local inset = guiInsetAuto()
+                    dbgCross(2, ax, ay, Color3.fromRGB(60, 255, 60), string.format("Abs %d,%d", ax, ay), 18)
+                    dbgCross(3, ax, ay + inset, Color3.fromRGB(255, 240, 60), string.format("Abs+inset(%d) %d,%d", inset, ax, ay + inset), 34)
+                    local tx, ty = guiCenter(target)
+                    dbgCross(4, tx, ty, Color3.fromRGB(255, 150, 40), string.format("target %d,%d", tx or 0, ty or 0), 50)
+                else
+                    for i = 2, 4 do dbgCross(i, nil) end
+                end
+                if not dbgDraw.info then
+                    dbgDraw.info = Drawing.new("Text")
+                    dbgDraw.info.Size = 14; dbgDraw.info.Outline = true; dbgDraw.info.Color = Color3.fromRGB(255, 255, 255)
+                end
+                local vs = workspace.CurrentCamera.ViewportSize
+                dbgDraw.info.Position = Vector2.new(12, vs.Y - 70)
+                dbgDraw.info.Text = string.format("viewport %dx%d | mouse scale %.2f (%s) | offsetY %s | gain %.2f,%.2f\n%s",
+                    vs.X, vs.Y, MouseCal.scale(), ui:GetValue("autoScale") == false and "manual" or "auto",
+                    tostring(ui:GetValue("clickOffsetY")), MouseIO.gainX, MouseIO.gainY,
+                    MouseCal.info:sub(1, 150))
+                dbgDraw.info.Visible = true
+            end)
+        end
+    end
+    pcall(dbgOverlayHide)
+    for _, d in pairs(dbgDraw.lines) do pcall(function() d:Remove() end) end
+    for _, d in pairs(dbgDraw.texts) do pcall(function() d:Remove() end) end
+    if dbgDraw.info then pcall(function() dbgDraw.info:Remove() end) end
 end)
 
 task.spawn(function()
     while ui.Alive do task.wait(0.3) end
-    dbg("unloading (ui.Alive became false)")
+    dbg("unloading")
     pcall(Util.writeStats, true)
     for _, t in pairs(banner) do pcall(function() t:Remove() end) end
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end

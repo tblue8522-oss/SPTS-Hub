@@ -1073,7 +1073,13 @@ local function guiCenter(obj)
     -- Measured on a real screen (125% display scaling): GetMouse == 1.25 * AbsolutePosition on both axes and NO top
     -- bar inset is involved (the guessed +36 px made clicks land below the button), so the inset defaults to 0.
     local s = MouseCal.scale()
-    return math.floor(x * s + 0.5), math.floor(y * s + 0.5)
+    local tx, ty = math.floor(x * s + 0.5), math.floor(y * s + 0.5)
+    local okV, vp = pcall(function() return workspace.CurrentCamera.ViewportSize end)
+    if okV and vp and (tx < 0 or ty < 0 or tx > vp.X or ty > vp.Y) then
+        dbg(string.format("target %d,%d is outside the screen %dx%d (scale %.2f): ignored", tx, ty, vp.X, vp.Y, s))
+        return nil
+    end
+    return tx, ty
 end
 
 -- mousemoveabs ignores where the Roblox window sits (it lands on the primary monitor), but
@@ -1278,6 +1284,7 @@ local function guiClick(obj)
     if MouseIO.cool[coolKey] and os.clock() < MouseIO.cool[coolKey] then
         return false
     end
+    if MouseIO.pauseUntil and os.clock() < MouseIO.pauseUntil then return false end
     return withOverlaysHidden(function()
     MouseCal.run() -- first click of the session measures the scale
     local x, y = guiCenter(obj)
@@ -1292,6 +1299,12 @@ local function guiClick(obj)
     local onTarget = cx ~= nil and math.abs(cx - x) <= 4 and math.abs(cy - y) <= 4
     if not onTarget then
         MouseIO.cool[coolKey] = os.clock() + 3
+        MouseIO.fails = (MouseIO.fails or 0) + 1
+        if MouseIO.fails >= 3 then -- the target keeps being wrong (bad scale?): stop moving the cursor instead of flailing
+            MouseIO.fails = 0
+            MouseIO.pauseUntil = os.clock() + 60
+            ui:Notify({ Title = "Mouse paused 60 s", Content = "3 failed attempts, scale " .. tostring(MouseCal.s) .. ". Redo Calibrate from cursor", Duration = 10 })
+        end
         local msg = string.format("SAFE BLOCK: cursor not on %s (target=%d,%d cursor=%s,%s gain=%.2f,%.2f)",
             coolKey, x, y, tostring(cx and math.floor(cx)), tostring(cy and math.floor(cy)), MouseIO.gainX, MouseIO.gainY)
         dbg(msg)
@@ -1306,6 +1319,7 @@ local function guiClick(obj)
         pcall(mouse1click)
     end
     task.wait(0.1)
+    MouseIO.fails = 0
     dbg("guiClick " .. tostring(obj.Name) .. " at " .. x .. "," .. y .. " cursor=" .. tostring(select(1, MouseIO.read())) .. "," .. tostring(select(2, MouseIO.read())) .. " arrived=" .. tostring(arrived))
     clickResult(arrived and true or false, (arrived and "clicked " or "clicked (cursor not exact) ") .. tostring(obj.Name))
     return true
@@ -3082,7 +3096,20 @@ sessIsland:AddButton({ Title = "Calibrate from cursor", ButtonText = "Start",
                 task.wait(0.03)
             end
             for _, d in ipairs({ l1, l2, tx }) do pcall(function() d:Remove() end) end
-            local mx, my = MouseIO.read()
+            -- the cursor must stay still: 8 reads over 0.4 s, all within 3 px of each other
+            local mx, my, minx, maxx, miny, maxy = nil, nil, 1e9, -1e9, 1e9, -1e9
+            local sumx, sumy, cnt = 0, 0, 0
+            for _ = 1, 8 do
+                local rx, ry = MouseIO.read()
+                if rx then
+                    minx, maxx, miny, maxy = math.min(minx, rx), math.max(maxx, rx), math.min(miny, ry), math.max(maxy, ry)
+                    sumx, sumy, cnt = sumx + rx, sumy + ry, cnt + 1
+                end
+                task.wait(0.05)
+            end
+            if cnt < 6 then msg = "could not read the cursor"; return end
+            if maxx - minx > 3 or maxy - miny > 3 then msg = "the cursor was moving: keep it still on the button and retry"; return end
+            mx, my = sumx / cnt, sumy / cnt
             local okP, ax, ay = pcall(function()
                 local p, sz = target.AbsolutePosition, target.AbsoluteSize
                 return p.X + sz.X / 2, p.Y + sz.Y / 2
@@ -3096,7 +3123,12 @@ sessIsland:AddButton({ Title = "Calibrate from cursor", ButtonText = "Start",
                 return
             end
             local snapped, good = MouseCal.snap(avg)
-            local s = good and snapped or (math.floor(avg * 20 + 0.5) / 20)
+            if not good then -- a wrong scale sends the cursor to random places: refuse and keep the previous one
+                msg = string.format("measured %.3f is not a Windows scale (1.00/1.25/1.50...). NOT saved, cursor was at %d,%d, button at %d,%d. Retry with the cursor exactly on the center",
+                    avg, mx, my, ax, ay)
+                return
+            end
+            local s = snapped
             MouseCal.s, MouseCal.done = s, true
             MouseCal.info = string.format("from cursor: scale %.2f (x=%.3f y=%.3f)", s, sx, sy)
             MouseCal.save(s)

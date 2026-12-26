@@ -2525,7 +2525,7 @@ overlayHide = function()
     return st
 end
 overlayShow = function(st)
-    if st.menu and ui.Alive then pcall(function() ui:SetOpen(true) end) end
+    -- the hub menu is NOT reopened by itself (it popped up right after the tier click); open it with its key
     if st.box and statsBox and ui.Alive then pcall(function() statsBox:SetVisible(true) end) end
 end
 

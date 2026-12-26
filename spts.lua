@@ -1316,6 +1316,7 @@ local function activate(obj)
 end
 
 -- Auto Play: click the IntroGui Play button whenever the intro/respawn screen is actually up
+local bootT = os.clock()
 spawnSafe("loop@1319", function()
     while ui.Alive do
         task.wait(1.5)
@@ -1324,7 +1325,15 @@ spawnSafe("loop@1319", function()
                 local pg = LocalPlayer:FindFirstChild("PlayerGui")
                 local ig = pg and pg:FindFirstChild("IntroGui")
                 local btn = ig and ig:FindFirstChild("PlayBtn")
-                if btn and isShown(btn) then activate(btn) end
+                -- Matcha cannot tell a hidden IntroGui from a visible one (Visible/Enabled read as nil), so PlayBtn always
+                -- looked "shown" and the cursor was sent to it every 1.5 s. Only click it when the character is dead /
+                -- missing (respawn screen) or right after the script started (join screen), and at most every 10 s.
+                local respawn = not alive()
+                local justJoined = os.clock() - bootT < 40
+                if btn and isShown(btn) and (respawn or justJoined) and os.clock() - (state.playLast or 0) > 10 then
+                    state.playLast = os.clock()
+                    activate(btn)
+                end
             end)
         end
     end

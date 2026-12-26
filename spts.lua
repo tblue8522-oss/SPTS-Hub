@@ -47,7 +47,7 @@ local function dbg(msg)
 end
 dbg("script loaded")
 -- Toggle state: GetValue returned nil for the Save=false toggles, so mirror them from their callbacks
-local flagMirror = { smartFarm = false, autoKill = false }
+local flagMirror = { smartFarm = false, autoKill = false, mouseDebug = false }
 local function isOn(name)
     local v = ui:GetValue(name)
     if v == nil then v = flagMirror[name] end
@@ -3081,7 +3081,8 @@ sessIsland:AddButton({ Title = "Calibrate from cursor", ButtonText = "Start",
         dbg("calibrate from cursor: " .. tostring(msg))
         ui:Notify({ Title = "Calibrate from cursor", Content = tostring(msg):sub(1, 120), Duration = 9 })
     end })
-sessIsland:AddToggle({ Title = "Mouse debug overlay", Flag = "mouseDebug", Default = false,
+sessIsland:AddToggle({ Title = "Mouse debug overlay", Flag = "mouseDebug", Default = false, Save = false,
+    Callback = function(v) flagMirror.mouseDebug = v and true or false end, -- never saved: always starts hidden
     Description = "Red = where GetMouse says the cursor is, green = button, orange = click target. Take a photo of it" })
 sessIsland:AddSlider({ Title = "GUI click Y offset", Flag = "clickOffsetY",
     Min = -60, Max = 80, Step = 1, Default = 0, Suffix = " px",
@@ -3460,7 +3461,7 @@ end
 spawnSafe("loop@3451", function()
     while ui.Alive do
         task.wait(0.05)
-        if ui:GetValue("mouseDebug") ~= true then
+        if not isOn("mouseDebug") then
             if dbgDraw.shown then dbgDraw.shown = false; pcall(dbgOverlayHide) end
         else
             dbgDraw.shown = true

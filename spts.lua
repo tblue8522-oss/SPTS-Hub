@@ -24,16 +24,25 @@ _G.SPTS_HUB_STOP = function() pcall(function() ui:Destroy() end) end -- closing 
 -- Every event connection goes through bind() so the unload can disconnect it
 local conns = {}
 local function bind(sig, fn)
-    local ok, c = pcall(function() return sig:Connect(fn) end)
+    local safe = function(...) local ok, e = pcall(fn, ...); if not ok and _G.SPTS_ONERR then _G.SPTS_ONERR("event", e) end end
+    local ok, c = pcall(function() return sig:Connect(safe) end)
     if ok and c then conns[#conns + 1] = c end
     return c
 end
 -- Debug log (readable from C:\matcha\workspace\spts_hub_log.txt) - Notify alone is easy to miss
 local LOG_FILE = "spts_hub_log.txt"
 pcall(function() if writefile then writefile(LOG_FILE, "") end end)
+local logBytes = 0
 local function dbg(msg)
     pcall(function()
-        if appendfile then appendfile(LOG_FILE, string.format("[%.1f] %s\n", os.clock(), tostring(msg))) end
+        if not appendfile then return end
+        local line = string.format("[%.1f] %s\n", os.clock(), tostring(msg))
+        logBytes = logBytes + #line
+        if logBytes > 200000 then -- keep the file small: a huge log makes every append slower over a long session
+            logBytes = #line
+            writefile(LOG_FILE, "[log trimmed]\n")
+        end
+        appendfile(LOG_FILE, line)
     end)
 end
 dbg("script loaded")
@@ -654,6 +663,27 @@ local function loopErr(name, err)
     end
 end
 
+-- Every background loop runs through spawnSafe: an uncaught error used to kill that loop for the rest of the
+-- session (farming, watchdog or the banner just stopped after a while). Now it is logged once and the loop restarts.
+local spawnSafe
+do
+    local raw = task.spawn
+    spawnSafe = function(name, fn)
+        return raw(function()
+            local fails = 0
+            while ui.Alive do
+                local t0 = os.clock()
+                local ok, err = pcall(fn)
+                if ok then return end
+                loopErr(name, err)
+                fails = os.clock() - t0 > 30 and 1 or fails + 1
+                task.wait(math.min(fails, 10))
+            end
+        end)
+    end
+    _G.SPTS_ONERR = function(name, err) loopErr(name, err) end
+end
+
 do
     -- stuck detection: no progress toward the same target for 3s -> hop up, then jump to target, then give up
     local stuck = { target = nil, lastD = 0, lastT = 0, strikes = 0 }
@@ -732,13 +762,20 @@ do
     -- Tween-like glide: tiny time-based steps driven by every frame source we have. moveStep uses the
     -- real elapsed time, so extra callers only make the steps smaller and the motion smoother.
     local RS = game:GetService("RunService")
-    for _, evName in ipairs({ "Heartbeat", "RenderStepped", "Stepped" }) do
-        bind(RS[evName], function() moveStep() end)
+    local lastMS = 0
+    local function moveStepOnce() -- up to 4 frame sources call this; one step per ~12 ms is enough (moveStep uses real dt)
+        local n = os.clock()
+        if n - lastMS < 0.012 then return end
+        lastMS = n
+        moveStep()
     end
-    task.spawn(function() while ui.Alive do task.wait(); moveStep() end end)
+    for _, evName in ipairs({ "Heartbeat", "RenderStepped", "Stepped" }) do
+        bind(RS[evName], moveStepOnce)
+    end
+    spawnSafe("move-pump", function() while ui.Alive do task.wait(); moveStepOnce() end end)
 end
 
-task.spawn(function()
+spawnSafe("loop@778", function()
     local wasNoclip = false
     while ui.Alive do
         task.wait(0.1)
@@ -801,7 +838,7 @@ local state = {
 -- ---- Active-tier check: the UI does not show which tier is on, but the gain rate of the trained stat does.
 -- After a pick the rate must clearly rise (new tier works); later it must not fall (tier got lost).
 local rateSamples = {}
-task.spawn(function()
+spawnSafe("loop@841", function()
     while ui.Alive do
         task.wait(0.5)
         pcall(function()
@@ -855,7 +892,7 @@ local function checkTier(kind)
 end
 
 -- Respawn detection
-task.spawn(function()
+spawnSafe("loop@895", function()
     local lastChar, lastHP = nil, nil
     while ui.Alive do
         task.wait(0.2)
@@ -1279,7 +1316,7 @@ local function activate(obj)
 end
 
 -- Auto Play: click the IntroGui Play button whenever the intro/respawn screen is actually up
-task.spawn(function()
+spawnSafe("loop@1319", function()
     while ui.Alive do
         task.wait(1.5)
         if ui:GetValue("autoPlay") ~= false and (isOn("smartFarm") or isOn("autoKill")) then
@@ -1420,7 +1457,7 @@ function Util.sathTrip()
 end
 
 -- Auto-claim quest completions
-task.spawn(function()
+spawnSafe("loop@1460", function()
     while ui.Alive do
         task.wait(2)
         if ui:GetValue("autoQuest") then
@@ -1685,7 +1722,7 @@ local function dumbbellExpected()
         and hasTool(EQUIP_TOOLS.db.name) and tableTier("db") > 0
 end
 
-task.spawn(function()
+spawnSafe("loop@1725", function()
     while ui.Alive do
         task.wait(0.3)
         if os.clock() - (state.gateLog or 0) > 5 then
@@ -1745,7 +1782,7 @@ end)
 -- ============================================================
 -- Farm / freeze loop + position lock
 -- ============================================================
-task.spawn(function()
+spawnSafe("loop@1785", function()
     local wasFarm = false
     while ui.Alive do
         task.wait(0.1)
@@ -1786,7 +1823,7 @@ end)
 -- ============================================================
 -- Safety: flee to the safe spot on low HP / nearby player, then pause farming
 -- ============================================================
-task.spawn(function()
+spawnSafe("loop@1826", function()
     while ui.Alive do
         task.wait(0.2)
         local okS, errS = pcall(function()
@@ -1847,7 +1884,7 @@ local function spamAttack()
     end
 end
 
-task.spawn(function()
+spawnSafe("loop@1887", function()
     local prevEnemyCount = 0
     while ui.Alive do
         if isOn("autoKill") and os.clock() >= state.pauseUntil then
@@ -1912,7 +1949,7 @@ task.spawn(function()
     end
 end)
 
-task.spawn(function()
+spawnSafe("loop@1952", function()
     local wasOn = false
     while ui.Alive do
         task.wait(0.1)
@@ -1945,7 +1982,7 @@ do
     dbg("antiAfk VirtualUser/Idled hook: " .. (okVU and "ok" or ("unavailable: " .. tostring(errVU))))
 end
 
-task.spawn(function()
+spawnSafe("loop@1985", function()
     while ui.Alive do
         for _ = 1, 12 do
             if not ui.Alive then return end
@@ -2411,7 +2448,7 @@ end)
 -- ============================================================
 -- Speed Boost + Infinite Jump
 -- ============================================================
-task.spawn(function()
+spawnSafe("loop@2451", function()
     while ui.Alive do
         task.wait(0.1)
         if ui:GetValue("speedBoost") then
@@ -2486,7 +2523,7 @@ end
 -- ============================================================
 -- Periodic Update Loop
 -- ============================================================
-task.spawn(function()
+spawnSafe("loop@2526", function()
     local lastRate = 0
     while ui.Alive do
         task.wait(0.3)
@@ -3045,7 +3082,7 @@ sessIsland:AddButton({ Title = "Save Config Now", Callback = function()
     ui:Notify({ Title = "Config", Content = "Saved (needs writefile in Matcha)" })
 end })
 
-task.spawn(function()
+spawnSafe("loop@3085", function()
     while ui.Alive do
         task.wait(3)
         if ui:GetValue("autoRejoin") then
@@ -3228,7 +3265,7 @@ function Util.spendTokens()
     return bought
 end
 
-task.spawn(function()
+spawnSafe("loop@3268", function()
     local lastTok = nil
     while ui.Alive do
         task.wait(10)
@@ -3258,7 +3295,7 @@ task.spawn(function()
 end)
 
 -- Stall watchdog: the trained stat has not grown for minutes although Smart Farm is on
-task.spawn(function()
+spawnSafe("loop@3298", function()
     local last = { key = nil, v = nil, t = os.clock() }
     local step, lastSave = 0, os.clock()
     while ui.Alive do
@@ -3311,7 +3348,7 @@ banner.main.Size = 22
 banner.sub.Size = 15
 banner.info.Size = 14
 banner.info.Color = Color3.fromRGB(200, 200, 255)
-task.spawn(function()
+spawnSafe("loop@3351", function()
     while ui.Alive do
         task.wait(0.25)
         -- side training only exists for Fist Strength (dumbbell): hide its dropdown for other stats
@@ -3362,7 +3399,7 @@ end)
 -- Auto focus: when Roblox lost focus while farming, click an empty spot at the top of the Roblox window.
 -- (Cursor is steered into the window by Mouse feedback, so this works on any monitor.)
 pcall(function() if setrobloxinput then setrobloxinput(true); dbg("setrobloxinput(true) called, rbxActive=" .. tostring(isrbxactive and isrbxactive())) end end)
-task.spawn(function()
+spawnSafe("loop@3402", function()
     local lostAt, lastTry = nil, 0
     while ui.Alive do
         task.wait(0.5)
@@ -3411,7 +3448,7 @@ local function dbgOverlayHide()
     for i = 1, 4 do dbgCross(i, nil) end
     if dbgDraw.info then dbgDraw.info.Visible = false end
 end
-task.spawn(function()
+spawnSafe("loop@3451", function()
     while ui.Alive do
         task.wait(0.05)
         if ui:GetValue("mouseDebug") ~= true then
@@ -3459,7 +3496,17 @@ task.spawn(function()
     if dbgDraw.info then pcall(function() dbgDraw.info:Remove() end) end
 end)
 
-task.spawn(function()
+task.spawn(function() -- one line a minute: if the script dies, the last line shows when and the memory it used
+    local t0 = os.clock()
+    while ui.Alive do
+        task.wait(60)
+        dbg(string.format("alive %d min | lua mem %.1f MB | connections %d | farm=%s", math.floor((os.clock() - t0) / 60),
+            collectgarbage("count") / 1024, #conns, tostring(isOn("smartFarm"))))
+        if collectgarbage("count") > 300 * 1024 then collectgarbage() end
+    end
+end)
+
+spawnSafe("loop@3509", function()
     while ui.Alive do task.wait(0.3) end
     dbg("unloading")
     pcall(Util.writeStats, true)

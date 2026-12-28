@@ -280,21 +280,22 @@ local CHAINS = {
 -- BT ladder: every BT area alone, then every area again with Chain I..IV (each chain multiplies the area
 -- requirement: area 1 = chain BT, x2.65 per area step). Entry = { name, pos, reqBT, mult, chainTier }.
 -- The list is ascending by requirement, so "best area" and "next area" work on one simple ladder.
-do
-    local baseAreas = SPOTS.BT
-    -- Measured in game (Chain I): Acid shows "Min Req 5.597Qa+", Red Acid Pool "13.79Qa+" with Chain I base 25T:
-    -- 25T * step^6 = 5.597Qa and 25T * step^7 = 13.79Qa  =>  step = 2.464 (the old 2.65 put Red Acid Pool at 22.9Qa,
-    -- so the farm stayed in the green zone although the red one was already unlocked)
-    local CHAIN_AREA_STEP = 2.464
+local BT_BASE = SPOTS.BT
+local CHAIN_AREA_STEP = 2.464
+-- Measured in game (Chain I): Acid shows "Min Req 5.597Qa+", Red Acid Pool "13.79Qa+" with Chain I base 25T:
+-- 25T * step^6 = 5.597Qa and 25T * step^7 = 13.79Qa  =>  step = 2.464 (the old 2.65 put Red Acid Pool at 22.9Qa,
+-- so the farm stayed in the green zone although the red one was already unlocked)
+local function rebuildBTLadder() -- also called when the game's own chain requirements are read (learnChainReqs)
     local ladder = {}
-    for _, sp in ipairs(baseAreas) do ladder[#ladder + 1] = { sp[1], sp[2], sp[3], sp[4], 0 } end
+    for _, sp in ipairs(BT_BASE) do ladder[#ladder + 1] = { sp[1], sp[2], sp[3], sp[4], 0 } end
     for c, ch in ipairs(CHAINS) do
-        for i, sp in ipairs(baseAreas) do
+        for i, sp in ipairs(BT_BASE) do
             ladder[#ladder + 1] = { ch.name .. " + " .. sp[1], sp[2], ch.req * CHAIN_AREA_STEP ^ (i - 1), sp[4] * ch.mult, c }
         end
     end
     SPOTS.BT = ladder
 end
+rebuildBTLadder()
 
 -- [10] Dumbbells (FS boost): unlocks at Quest T23 (250T FS).
 local DUMBBELLS = {
@@ -1612,6 +1613,53 @@ local function buttonLocked(btn)
     if not ok then return true end
     return locked
 end
+
+-- The CHAINS table is outdated (game now has Chain XI): read each chain button's own "Req: +X BT" label and
+-- rebuild the zone ladder from it, adding chains the table does not know.
+local ROMAN = { "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "XIII", "XIV", "XV" }
+local function learnChainReqs()
+    local list = tierButtons("chain")
+    if #list == 0 then return end
+    local changed = false
+    for i, b in ipairs(list) do
+        local need
+        pcall(function()
+            for _, d in ipairs(b:GetDescendants()) do
+                if d:IsA("TextLabel") then
+                    local t = tostring(d.Text or "")
+                    if t:lower():find("req", 1, true) then
+                        local num, key = t:match("[Rr]eq:?%s*%+?%s*([%d%.,]+%s*%a*)%s+(%a%a)")
+                        if key and key:upper() == "BT" then need = parseNumber(num) end
+                        break
+                    end
+                end
+            end
+        end)
+        if need and need > 0 then
+            local ch = CHAINS[i]
+            if not ch then
+                if i > #CHAINS + 1 then break end
+                CHAINS[i] = { name = "Chain " .. (ROMAN[i] or i), mult = (CHAINS[i - 1] and CHAINS[i - 1].mult or 1) * 30, req = need }
+                changed = true
+            elseif math.abs(ch.req - need) / need > 0.001 then
+                ch.req = need
+                changed = true
+            end
+        end
+    end
+    if changed then
+        rebuildBTLadder()
+        local parts = {}
+        for i, c in ipairs(CHAINS) do parts[#parts + 1] = c.name .. "=" .. fmt(c.req) end
+        dbg("chain requirements from the game: " .. table.concat(parts, ", "))
+    end
+end
+spawnSafe("chain-req-learner", function()
+    while ui.Alive do
+        task.wait(4)
+        pcall(learnChainReqs)
+    end
+end)
 
 -- Usable tier = what the UI allows (first "Req" label that is not met), capped by the requirement tables:
 -- the game cannot be asked which tiers are unlocked, so a tier above the table cap is never picked.

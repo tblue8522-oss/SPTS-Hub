@@ -1643,7 +1643,9 @@ local function bestTier(kind)
     for i, b in ipairs(list) do
         if buttonLocked(b) then res = i - 1; break end
     end
-    if #list > 0 then res = math.min(res, tableTier(kind)) end
+    -- Chains: trust the game's own "Req: +X BT" label on each button (buttonLocked compares it with your real stat).
+    -- The hard-coded CHAINS table is outdated (the game now has Chain XI), and capping by it kept the farm on Chain I.
+    if #list > 0 and kind ~= "chain" then res = math.min(res, tableTier(kind)) end
     tierCache[kind] = { t = os.clock(), res = res }
     return res
 end

@@ -1647,6 +1647,22 @@ local function learnChainReqs()
             end
         end
     end
+    -- The game says tier N is unlocked, so BT >= its real requirement. If the table/label still claims more, the table
+    -- is outdated: lower it to your current BT so that chain's zones become eligible (they were stuck on the old 60Qa).
+    local bt = readStat("BT")
+    if bt and bt > 0 then
+        local unlocked = 0
+        for i, b in ipairs(list) do
+            if buttonLocked(b) then break end
+            unlocked = i
+        end
+        for i = 1, math.min(unlocked, #CHAINS) do
+            if CHAINS[i].req > bt then
+                CHAINS[i].req = bt
+                changed = true
+            end
+        end
+    end
     if changed then
         rebuildBTLadder()
         local parts = {}

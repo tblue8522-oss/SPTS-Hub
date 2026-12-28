@@ -3044,39 +3044,48 @@ sessIsland:AddButton({ Title = "Detect scale now", ButtonText = "Detect",
         ui:Notify({ Title = "Mouse scale", Content = MouseCal.info:sub(1, 120), Duration = 8 })
     end })
 sessIsland:AddButton({ Title = "Calibrate from cursor", ButtonText = "Start",
-    Description = "Open a tier menu, press Start, then put the cursor on the CENTER of the first tier button within 6 s",
+    Description = "Open a tier menu, press Start, then put the cursor on the CENTER of any tier button (tier 1, 2, 3...) within 6 s",
     Callback = function()
-        local target
+        -- every visible tier button of any menu is a candidate: you may put the cursor on tier 1, 2, 3...
+        local cands = {}
         for _, kind in ipairs({ "chain", "db", "weight" }) do
             for _, b in ipairs(tierButtons(kind)) do
-                if isShown(b) then target = b; break end
+                if isShown(b) then cands[#cands + 1] = b end
             end
-            if target then break end
         end
-        if not target then
+        if #cands == 0 then
             ui:Notify({ Title = "Calibrate from cursor", Content = "Open a tier menu first (equip the chain)", Duration = 6 })
             return
         end
         local msg
-        withOverlaysHidden(function() -- the hub window hides so the button is visible
+        withOverlaysHidden(function() -- the hub window hides so the buttons are visible
             task.wait(6.5)
             local mx, my = MouseIO.read()
-            local okP, ax, ay = pcall(function()
-                local p, sz = target.AbsolutePosition, target.AbsoluteSize
-                return p.X + sz.X / 2, p.Y + sz.Y / 2
-            end)
-            if not (mx and okP and ax and ax > 50 and ay > 50) then msg = "could not read cursor or button"; return end
-            local sx, sy = mx / ax, my / ay
-            local avg = (sx + sy) / 2
-            if math.abs(sx - sy) / avg > 0.08 or avg < 0.8 or avg > 3.2 then
-                msg = string.format("inconsistent: x=%.3f y=%.3f (cursor %d,%d button %d,%d). Put the cursor on the button centre and retry",
-                    sx, sy, mx, my, ax, ay)
+            if not mx then msg = "could not read the cursor"; return end
+            local best, bestErr, report
+            for _, b in ipairs(cands) do
+                local okP, ax, ay = pcall(function()
+                    local p, sz = b.AbsolutePosition, b.AbsoluteSize
+                    return p.X + sz.X / 2, p.Y + sz.Y / 2
+                end)
+                if okP and ax and ay and ax > 50 and ay > 50 then
+                    local sx, sy = mx / ax, my / ay
+                    local avg = (sx + sy) / 2
+                    local err = math.abs(sx - sy) / avg
+                    report = report or string.format("cursor %d,%d vs first button %d,%d (x=%.3f y=%.3f)", mx, my, ax, ay, sx, sy)
+                    if err <= 0.08 and avg >= 0.8 and avg <= 3.2 and (not bestErr or err < bestErr) then
+                        best, bestErr = { sx = sx, sy = sy, avg = avg }, err
+                    end
+                end
+            end
+            if not best then
+                msg = "no tier button is under the cursor: " .. tostring(report) .. ". Put the cursor on the CENTER of a tier button and retry"
                 return
             end
-            local snapped, good = MouseCal.snap(avg)
-            local s = good and snapped or (math.floor(avg * 20 + 0.5) / 20)
+            local snapped, good = MouseCal.snap(best.avg)
+            local s = good and snapped or (math.floor(best.avg * 20 + 0.5) / 20)
             MouseCal.s, MouseCal.done = s, true
-            MouseCal.info = string.format("from cursor: scale %.2f (x=%.3f y=%.3f)", s, sx, sy)
+            MouseCal.info = string.format("from cursor: scale %.2f (x=%.3f y=%.3f)", s, best.sx, best.sy)
             pcall(function() autoScaleCtl:SetValue(false) end) -- keep it manual so it survives the next session
             pcall(function() clickScaleCtl:SetValue(s) end)
             msg = MouseCal.info

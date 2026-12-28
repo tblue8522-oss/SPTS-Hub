@@ -1656,6 +1656,8 @@ local function learnChainReqs()
             if buttonLocked(b) then break end
             unlocked = i
         end
+        local capC = tonumber(ui:GetValue("maxChain")) or 0
+        if capC > 0 then unlocked = math.min(unlocked, capC) end
         for i = 1, math.min(unlocked, #CHAINS) do
             if CHAINS[i].req > bt then
                 CHAINS[i].req = bt
@@ -1670,10 +1672,25 @@ local function learnChainReqs()
         dbg("chain requirements from the game: " .. table.concat(parts, ", "))
     end
 end
+local lastTierDump
 spawnSafe("chain-req-learner", function()
     while ui.Alive do
         task.wait(4)
         pcall(learnChainReqs)
+        pcall(function() -- what the tier buttons say, so a missing "Req" label on locked chains can be seen in the log
+            local list = tierButtons("chain")
+            if #list == 0 then return end
+            local parts = {}
+            for i, b in ipairs(list) do
+                local txt = {}
+                for _, d in ipairs(b:GetDescendants()) do
+                    if d:IsA("TextLabel") or d:IsA("TextButton") then txt[#txt + 1] = tostring(d.Text or ""):gsub("[\r\n]+", " ") end
+                end
+                parts[#parts + 1] = i .. "[" .. (buttonLocked(b) and "locked" or "open") .. "]=" .. table.concat(txt, "|")
+            end
+            local dump = table.concat(parts, "  ")
+            if dump ~= lastTierDump then lastTierDump = dump; dbg("chain buttons: " .. dump) end
+        end)
     end
 end)
 
@@ -1710,6 +1727,9 @@ local function bestTier(kind)
     -- Chains: trust the game's own "Req: +X BT" label on each button (buttonLocked compares it with your real stat).
     -- The hard-coded CHAINS table is outdated (the game now has Chain XI), and capping by it kept the farm on Chain I.
     if #list > 0 and kind ~= "chain" then res = math.min(res, tableTier(kind)) end
+    -- manual cap: if the game shows no "Req" label on locked chains, the script cannot tell which ones you own
+    local capC = tonumber(ui:GetValue("maxChain")) or 0
+    if kind == "chain" and capC > 0 then res = math.min(res, capC) end
     tierCache[kind] = { t = os.clock(), res = res }
     return res
 end
@@ -3083,6 +3103,8 @@ sessIsland:AddToggle({ Title = "Auto Rejoin on kick / disconnect", Flag = "autoR
     Description = "Reloads the hub after rejoin if queue_on_teleport exists" })
 sessIsland:AddToggle({ Title = "Pause clicks while I use mouse/keys", Flag = "userGuard", Default = true,
     Description = "Hub waits (max 4s) instead of grabbing the cursor or keys while you use them" })
+sessIsland:AddSlider({ Title = "Max chain tier I own (0 = auto)", Flag = "maxChain", Min = 0, Max = 11, Step = 1, Default = 0,
+    Description = "Set it to your highest unlocked chain if the script tries a chain you do not have" })
 sessIsland:AddToggle({ Title = "Safe Body Toughness farm (3x req)", Flag = "safeBT", Default = false,
     Description = "BT areas (incl. chain areas) are only used once your BT is 3x their requirement" })
 sessIsland:AddToggle({ Title = "Auto spend tokens", Flag = "autoSpend", Default = true,

@@ -3497,9 +3497,7 @@ end)
 -- Mouse debug overlay (Settings > Session > "Mouse debug overlay"): draws, in the same space as the status banner,
 -- where the script THINKS things are, so one photo of the screen shows which coordinate space is off:
 --   RED    cross = where GetMouse() says the cursor is   -> should sit exactly under the real cursor
---   GREEN  cross = centre of the first tier button from AbsolutePosition alone -> should sit on the button
---   YELLOW cross = same + top bar inset
---   ORANGE cross = the click target the script steers the cursor to (mouse space, scaled)
+--   ORANGE crosses T1, T2, ... = the click target for each tier button (mouse space, scaled): T2 must sit on the 2nd button
 local dbgDraw = { lines = {}, texts = {} }
 local function dbgCross(i, x, y, color, label, labelDy)
     local l1, l2, t = dbgDraw.lines[i * 2 - 1], dbgDraw.lines[i * 2], dbgDraw.texts[i]
@@ -3517,7 +3515,7 @@ local function dbgCross(i, x, y, color, label, labelDy)
     l1.Visible = true; l2.Visible = true; t.Visible = true
 end
 local function dbgOverlayHide()
-    for i = 1, 4 do dbgCross(i, nil) end
+    for i = 1, 12 do dbgCross(i, nil) end
     if dbgDraw.info then dbgDraw.info.Visible = false end
 end
 spawnSafe("loop@3451", function()
@@ -3530,23 +3528,24 @@ spawnSafe("loop@3451", function()
             pcall(function()
                 local mx, my = MouseIO.read()
                 dbgCross(1, mx, my, Color3.fromRGB(255, 50, 50), string.format("GetMouse %d,%d", mx or 0, my or 0), -34)
-                local target
+                -- one numbered ORANGE cross per tier button of the open menu: this is exactly where the script would
+                -- click tier 1, 2, 3 ... (before, only the first button was drawn, so it always looked like "Chains I")
+                local list
                 for _, kind in ipairs({ "chain", "db", "weight" }) do
-                    for _, b in ipairs(tierButtons(kind)) do
-                        if isShown(b) then target = b; break end
+                    local l = tierButtons(kind)
+                    for _, b in ipairs(l) do
+                        if isShown(b) then list = l; break end
                     end
-                    if target then break end
+                    if list then break end
                 end
-                if target then
-                    local p, s = target.AbsolutePosition, target.AbsoluteSize
-                    local ax, ay = p.X + s.X / 2, p.Y + s.Y / 2
-                    local inset = guiInsetAuto()
-                    dbgCross(2, ax, ay, Color3.fromRGB(60, 255, 60), string.format("Abs %d,%d", ax, ay), 18)
-                    dbgCross(3, ax, ay + inset, Color3.fromRGB(255, 240, 60), string.format("Abs+inset(%d) %d,%d", inset, ax, ay + inset), 34)
-                    local tx, ty = guiCenter(target)
-                    dbgCross(4, tx, ty, Color3.fromRGB(255, 150, 40), string.format("target %d,%d", tx or 0, ty or 0), 50)
-                else
-                    for i = 2, 4 do dbgCross(i, nil) end
+                for i = 2, 12 do
+                    local b = list and list[i - 1]
+                    if b then
+                        local tx, ty = guiCenter(b)
+                        if tx then dbgCross(i, tx, ty, Color3.fromRGB(255, 150, 40), "T" .. (i - 1), 18) else dbgCross(i, nil) end
+                    else
+                        dbgCross(i, nil)
+                    end
                 end
                 if not dbgDraw.info then
                     dbgDraw.info = Drawing.new("Text")

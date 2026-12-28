@@ -282,7 +282,10 @@ local CHAINS = {
 -- The list is ascending by requirement, so "best area" and "next area" work on one simple ladder.
 do
     local baseAreas = SPOTS.BT
-    local CHAIN_AREA_STEP = 2.65
+    -- Measured in game (Chain I): Acid shows "Min Req 5.597Qa+", Red Acid Pool "13.79Qa+" with Chain I base 25T:
+    -- 25T * step^6 = 5.597Qa and 25T * step^7 = 13.79Qa  =>  step = 2.464 (the old 2.65 put Red Acid Pool at 22.9Qa,
+    -- so the farm stayed in the green zone although the red one was already unlocked)
+    local CHAIN_AREA_STEP = 2.464
     local ladder = {}
     for _, sp in ipairs(baseAreas) do ladder[#ladder + 1] = { sp[1], sp[2], sp[3], sp[4], 0 } end
     for c, ch in ipairs(CHAINS) do
